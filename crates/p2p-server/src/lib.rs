@@ -137,11 +137,17 @@ pub async fn start_server(cfg: ServerConfig) -> Result<P2pServerHandle> {
     let probe_addr = probe_socket.local_addr()?;
 
     let probe_v6 = match cfg.probe_v6_bind {
-        Some(addr) => {
-            let sock = Arc::new(UdpSocket::bind(addr).await?);
-            let local = sock.local_addr()?;
-            Some((sock, local))
-        }
+        Some(addr) => match UdpSocket::bind(addr).await {
+            Ok(sock) => {
+                let sock = Arc::new(sock);
+                let local = sock.local_addr()?;
+                Some((sock, local))
+            }
+            Err(err) => {
+                tracing::warn!(%addr, %err, "IPv6 address-probe bind unavailable; continuing with IPv4");
+                None
+            }
+        },
         None => None,
     };
     let probe_v6_addr = probe_v6.as_ref().map(|(_, a)| *a);

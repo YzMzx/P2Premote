@@ -149,7 +149,8 @@ impl P2pNode {
             .mtu_discovery_config(None)
             .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
             .keep_alive_interval(Some(Duration::from_secs(5)))
-            .datagram_receive_buffer_size(Some(256 * 1024));
+            .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+            .datagram_send_buffer_size(2 * 1024 * 1024);
 
         let mut server_config =
             ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls)?));
@@ -269,6 +270,7 @@ impl P2pNode {
                                         session_id,
                                         session_key,
                                         &peer_candidates,
+                                        &local_cands,
                                         relay_rt,
                                     );
                                     let (p_shut_tx, p_shut_rx) = watch::channel(false);
@@ -416,7 +418,7 @@ impl P2pNode {
         self.signal_tx
             .send(SignalMessage::ConnectRequest {
                 target_peer_id: target_peer_id.to_string(),
-                candidates: local_cands,
+                candidates: local_cands.clone(),
             })
             .await
             .map_err(|_| anyhow!("signaling channel closed"))?;
@@ -463,7 +465,13 @@ impl P2pNode {
 
         let (virtual_addr, ready_notify, direct_ready_notify, event_tx) = self
             .path_manager
-            .register_session(session_id, session_key, &peer_candidates, relay_rt);
+            .register_session(
+                session_id,
+                session_key,
+                &peer_candidates,
+                &local_cands,
+                relay_rt,
+            );
 
         let (prober_shutdown, prober_shut_rx) = watch::channel(false);
         spawn_session_prober(
@@ -515,7 +523,8 @@ impl P2pNode {
             .mtu_discovery_config(None)
             .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
             .keep_alive_interval(Some(Duration::from_secs(5)))
-            .datagram_receive_buffer_size(Some(256 * 1024));
+            .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+            .datagram_send_buffer_size(2 * 1024 * 1024);
 
         let mut client_config =
             ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls)?));

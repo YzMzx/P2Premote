@@ -560,3 +560,55 @@ async fn test_parallel_race_elects_strict_highest_priority_p0() {
     );
     verify_quic_stream_and_datagram(&sess_a, &sess_b, "race-p0").await;
 }
+
+/// P3 Predictive Multi-Port Punch: PortRestrictedCone <-> Sequential-Port Symmetric NAT (+2 stride)
+/// breaks through to direct P3-NAT-Punch without falling back permanently to P4 UDP Relay!
+#[tokio::test]
+async fn test_p3_predictive_multiport_punch_through_sequential_symmetric_nat() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(61, 55001),
+        server_addrs.clone(),
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::SymmetricSequential { stride: 2 },
+        fake_lan_addr(62, 55002),
+        server_addrs,
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("pred-cone-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("pred-sym-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("pred-sym-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
+        "expected predictive multi-port P3 NAT punch through sequential symmetric NAT, got {:?}",
+        sess_a.all_paths()
+    );
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-predictive-punch").await;
+}

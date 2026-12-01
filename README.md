@@ -30,8 +30,10 @@
 
 - `crates/p2p-proto`：协议层（TLS 1.3 配置与指纹钉扎、首字节 Demux、信令、公网地址探测、打洞、UDP/TCP-TLS 中继、8 路 QUIC 远控应用帧）
 - `crates/p2p-server`：服务端（TLS 1.3 信令撮合、IPv4/IPv6 地址探测、UDP/TCP-TLS 中继、证书持久化）
-- `crates/p2p-core`：客户端 P2P 核心（`MuxSocket`、`PathManager`、并行探测引擎、`RemoteSession` 8 路分发器、NAT/防火墙仿真器）
-- `crates/p2p-cli`：命令行联调与全通道诊断工具（`host` / `connect`）
+- `crates/p2p-core`：客户端 P2P 核心（`MuxSocket`、`PathManager`、并行探测与**多端口预测打洞**引擎、`RemoteSession` 8 路分发器、NAT/防火墙仿真器）
+- `crates/p2p-media`：跨平台媒体与系统交互引擎（Windows DXGI Desktop Duplication / GDI 采屏、Media Foundation 硬件 H.264 + 纯 Rust 自适应 JPEG 编解码、Win32 `SendInput` 键鼠注入、WASAPI 实时音频内录/播放、系统剪贴板双向防回环同步）
+- `crates/p2p-desktop`：原生 **wgpu + winit + egui-wgpu** 桌面远控客户端/被控端 GUI（GPU 纹理零拷贝渲染、原生键鼠接管、文件拖拽传输、TLS 1.3 / 路径 / RTT / FPS 悬浮监控栏）
+- `crates/p2p-cli`：命令行联调与无头被控端工具（`host` 诊断模式 / `host --real` 真实远控模式 / `connect`）
 - `.github/workflows/`：GitHub Actions 跨平台 CI 与 Release 自动构建打包（Linux amd64/arm64、Windows x64、macOS arm64/x64）
 - `deploy/`：Linux VPS 一键 systemd 部署脚本、Docker Compose 部署、Windows 一键安装脚本
 
@@ -49,6 +51,12 @@ cargo run -p p2p-cli -- host --peer-id host-1 --signal 127.0.0.1:7000 --probe-v4
 
 # 4. 启动控制端 (Client，自动验证 TLS 1.3 + 全部 8 路 QUIC 通道)
 cargo run -p p2p-cli -- connect --peer-id client-1 --target host-1 --signal 127.0.0.1:7000 --probe-v4 127.0.0.1:7001 --secret my-pass
+
+# 5. 启动原生 wgpu 桌面客户端（图形界面，支持 Host / Client 切换、真实桌面渲染与键鼠/音频/剪贴板/拖拽传文件）
+cargo run --release -p p2p-desktop
+
+# 或使用命令行无头真实被控端（配合 p2p-desktop 远程控制）
+cargo run --release -p p2p-cli -- host --real --peer-id host-1 --signal 127.0.0.1:7000 --probe-v4 127.0.0.1:7001 --secret my-pass
 ```
 
 ## 五、跨平台构建与一键部署

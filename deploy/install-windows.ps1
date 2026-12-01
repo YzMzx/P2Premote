@@ -82,10 +82,10 @@ if ($FromSource) {
         throw "Cargo not found in PATH. Install Rust from https://rustup.rs or download a GitHub Release."
     }
 
-    Write-Info "Building p2p-server and p2p-cli (release) from $repoRoot..."
+    Write-Info "Building p2p-server, p2p-cli and p2p-desktop (release) from $repoRoot..."
     Push-Location $repoRoot
     try {
-        & cargo build --release -p p2p-server -p p2p-cli
+        & cargo build --release -p p2p-server -p p2p-cli -p p2p-desktop
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
@@ -95,6 +95,7 @@ if ($FromSource) {
 
     Copy-Item (Join-Path $repoRoot "target\release\p2p-server.exe") $InstallDir -Force
     Copy-Item (Join-Path $repoRoot "target\release\p2p-cli.exe") $InstallDir -Force
+    Copy-Item (Join-Path $repoRoot "target\release\p2p-desktop.exe") $InstallDir -Force
 } else {
     if ([string]::IsNullOrWhiteSpace($Repo)) {
         throw "Specify -Repo 'owner/P2Premote' (or set P2P_REPO env var), or pass -FromSource to build locally."
@@ -160,6 +161,10 @@ if ($FromSource) {
 
         Copy-Item $serverExe.FullName $InstallDir -Force
         Copy-Item $cliExe.FullName $InstallDir -Force
+        $desktopExe = Get-ChildItem -Path $extractDir -Filter "p2p-desktop.exe" -Recurse | Select-Object -First 1
+        if ($desktopExe) {
+            Copy-Item $desktopExe.FullName $InstallDir -Force
+        }
     } finally {
         if (Test-Path $tmpDir) {
             Remove-Item -Recurse -Force $tmpDir
@@ -179,3 +184,4 @@ Write-Host "Quick start:" -ForegroundColor Cyan
 Write-Host "  p2p-server --cert-dir `"$env:LOCALAPPDATA\P2Premote\certs`""
 Write-Host "  p2p-cli host --peer-id host-1 --signal 127.0.0.1:7000 --probe-v4 127.0.0.1:7001 --secret my-pass"
 Write-Host "  p2p-cli connect --peer-id client-1 --target host-1 --signal 127.0.0.1:7000 --probe-v4 127.0.0.1:7001 --secret my-pass"
+Write-Host "  p2p-desktop    # Launch native wgpu remote-desktop GUI"

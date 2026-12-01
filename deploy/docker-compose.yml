@@ -16,8 +16,8 @@ services:
       P2P_PUBLIC_IP: ${P2P_PUBLIC_IP:-}
       # Optional: 64-char hex HMAC secret for relay route tokens (recommended in production)
       P2P_RELAY_SECRET: ${P2P_RELAY_SECRET:-}
-      # Optional: enable IPv6 address probe (e.g. [::]:7001 when IPv6 networking is enabled)
-      P2P_PROBE_V6_BIND: ${P2P_PROBE_V6_BIND:-}
+      # IPv6 address probe enabled by default (gracefully falls back to IPv4 if container lacks IPv6)
+      P2P_PROBE_V6_BIND: ${P2P_PROBE_V6_BIND:-[::]:7001}
     ports:
       - "${P2P_SIGNAL_PORT:-7000}:7000/tcp"
       - "${P2P_PROBE_PORT:-7001}:7001/udp"

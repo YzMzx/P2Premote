@@ -25,7 +25,7 @@ SIGNAL_PORT="${P2P_SIGNAL_PORT:-7000}"
 PROBE_PORT="${P2P_PROBE_PORT:-7001}"
 RELAY_UDP_PORT="${P2P_RELAY_UDP_PORT:-7002}"
 RELAY_TCP_PORT="${P2P_RELAY_TCP_PORT:-7003}"
-ENABLE_IPV6_PROBE="${P2P_ENABLE_IPV6_PROBE:-0}"
+ENABLE_IPV6_PROBE="${P2P_ENABLE_IPV6_PROBE:-1}"
 FROM_SOURCE=0
 CONFIGURE_FIREWALL=1
 ACTION="install"
@@ -47,7 +47,8 @@ Options:
   --probe-port <port>        Address probe UDP port (default: 7001)
   --relay-udp-port <port>    UDP relay port (default: 7002)
   --relay-tcp-port <port>    TCP/TLS 1.3 relay port (default: 7003)
-  --enable-ipv6-probe        Enable IPv6 UDP probe listener on [::]:<probe-port>
+  --enable-ipv6-probe        Enable IPv6 UDP probe listener on [::]:<probe-port> (default: enabled)
+  --disable-ipv6-probe       Disable IPv6 UDP probe listener
   --no-firewall              Skip automatic ufw/firewalld port configuration
   --status                   Show running service status and TLS 1.3 fingerprint
   --uninstall                Stop and remove p2p-server systemd service & binaries
@@ -66,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --relay-udp-port)    RELAY_UDP_PORT="${2:-7002}"; shift 2 ;;
     --relay-tcp-port)    RELAY_TCP_PORT="${2:-7003}"; shift 2 ;;
     --enable-ipv6-probe) ENABLE_IPV6_PROBE=1; shift ;;
+    --disable-ipv6-probe) ENABLE_IPV6_PROBE=0; shift ;;
     --no-firewall)       CONFIGURE_FIREWALL=0; shift ;;
     --status)            ACTION="status"; shift ;;
     --uninstall)         ACTION="uninstall"; shift ;;

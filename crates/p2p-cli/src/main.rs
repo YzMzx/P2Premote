@@ -2,6 +2,10 @@ use anyhow::Result;
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use p2p_core::{NodeConfig, P2pNode, PathEvent, RemoteSession};
+use p2p_media::{
+    AudioCapturer, AutoVideoEncoder, ScreenCapturer, SystemClipboard, SystemInputInjector,
+    VideoEncoderPreference,
+};
 use p2p_proto::app::{
     AudioCodec, AuthControlMsg, ClipboardMime, ClipboardSyncMsg, MouseButton, MouseMoveMode,
     PermissionBits, ReliableInputEvent, VideoCodec,
@@ -42,6 +46,9 @@ enum Command {
         /// Optional directory to save incoming transferred files.
         #[arg(long)]
         download_dir: Option<PathBuf>,
+        /// Enable real desktop capture (DXGI/GDI + HW H.264/JPEG), WASAPI audio, SendInput, and OS clipboard sync.
+        #[arg(long, default_value_t = false)]
+        real: bool,
     },
     /// Run as Client (Initiator): connect via P0..P5 parallel probing and verify TLS 1.3 + all 8 QUIC channels.
     Connect {
@@ -102,6 +109,7 @@ async fn main() -> Result<()> {
             server_fp,
             secret,
             download_dir,
+            real,
         } => {
             let cfg = build_cfg(peer_id, signal, probe_v4, probe_v6, server_fp)?;
             let node = P2pNode::start(cfg).await?;
@@ -162,64 +170,230 @@ async fn main() -> Result<()> {
                         }
                     });
 
-                    // Control command handler (responds to RequestKeyframe with a synthetic H.264 video frame + Opus audio frame)
-                    let remote_ctrl = std::sync::Arc::clone(&remote);
-                    tokio::spawn(async move {
-                        while let Some(msg) = channels.control_rx.recv().await {
-                            println!("  [CONTROL RX] {msg:?}");
-                            if matches!(msg, AuthControlMsg::RequestKeyframe) {
-                                let fake_frame = vec![0x67u8; 4096];
-                                let _ = remote_ctrl.send_video_frame(
-                                    1,
-                                    1_000,
-                                    VideoCodec::H264,
-                                    true,
-                                    &fake_frame,
-                                );
-                                let _ = remote_ctrl.send_audio_frame(
-                                    1,
-                                    1_000,
-                                    AudioCodec::Opus,
-                                    2,
-                                    48,
-                                    Bytes::from_static(b"opus-realtime-audio-packet"),
-                                );
+                    if real {
+                        println!("  [REAL HOST] Starting DXGI/GDI capture + HW H.264/JPEG + WASAPI audio + SendInput + OS clipboard");
+                        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                        let keyframe_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                        let audio_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                        let profile = std::sync::Arc::new(parking_lot::Mutex::new((
+                            1280u32,
+                            720u32,
+                            30u8,
+                            4000u32,
+                            VideoEncoderPreference::Auto,
+                        )));
+
+                        // Video capture + encode loop
+                        let vid_remote = std::sync::Arc::clone(&remote);
+                        let vid_stop = stop_rx.clone();
+                        let vid_kf = std::sync::Arc::clone(&keyframe_req);
+                        let vid_prof = std::sync::Arc::clone(&profile);
+                        std::thread::spawn(move || {
+                            let Ok(mut cap) = ScreenCapturer::new(0) else {
+                                eprintln!("  [REAL HOST] ScreenCapturer init failed");
+                                return;
+                            };
+                            println!("  [REAL HOST] Capture backend: {}", cap.backend_name());
+                            let (mut mw, mut mh, mut fps, mut kbps, mut pref) = *vid_prof.lock();
+                            let mut enc = AutoVideoEncoder::new(pref, kbps, fps);
+                            let mut fid = 1u32;
+                            let start = Instant::now();
+                            while !*vid_stop.borrow() {
+                                let t0 = Instant::now();
+                                let cur = *vid_prof.lock();
+                                if cur != (mw, mh, fps, kbps, pref) {
+                                    let changed = cur.4 != pref;
+                                    (mw, mh, fps, kbps, pref) = cur;
+                                    if changed {
+                                        enc = AutoVideoEncoder::new(pref, kbps, fps);
+                                    } else {
+                                        enc.set_profile(kbps, fps);
+                                    }
+                                }
+                                if vid_kf.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                    enc.request_keyframe();
+                                }
+                                if let Ok(Some(f)) = cap.capture_frame() {
+                                    let scaled = f.downscale_if_needed(mw, mh);
+                                    if let Ok(Some(pkt)) = enc.encode(&scaled) {
+                                        if vid_remote
+                                            .send_video_frame(
+                                                fid,
+                                                start.elapsed().as_micros() as u64,
+                                                pkt.codec,
+                                                pkt.is_keyframe,
+                                                &pkt.data,
+                                            )
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        fid = fid.wrapping_add(1);
+                                    }
+                                }
+                                let dur = Duration::from_millis((1000 / (fps.max(1) as u64)).max(16));
+                                if let Some(rem) = dur.checked_sub(t0.elapsed()) {
+                                    std::thread::sleep(rem);
+                                }
                             }
-                        }
-                    });
+                        });
 
-                    // MouseMove datagram logger
-                    tokio::spawn(async move {
-                        while let Some(mv) = channels.mouse_move_rx.recv().await {
-                            println!("  [DGRAM MOUSE MOVE] {mv:?}");
-                        }
-                    });
+                        // WASAPI loopback audio loop
+                        let aud_remote = std::sync::Arc::clone(&remote);
+                        let aud_stop = stop_rx.clone();
+                        let aud_flag = std::sync::Arc::clone(&audio_on);
+                        std::thread::spawn(move || {
+                            let Ok(mut cap) = AudioCapturer::new() else { return; };
+                            if !cap.is_active() { return; }
+                            let start = Instant::now();
+                            let mut seq = 1u32;
+                            while !*aud_stop.borrow() {
+                                if aud_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                    for pkt in cap.poll_packets() {
+                                        if aud_remote
+                                            .send_audio_frame(
+                                                seq,
+                                                start.elapsed().as_micros() as u64,
+                                                pkt.codec,
+                                                pkt.channels,
+                                                pkt.sample_rate_khz,
+                                                pkt.payload,
+                                            )
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        seq = seq.wrapping_add(1);
+                                    }
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        });
 
-                    // Reliable input logger
-                    tokio::spawn(async move {
-                        while let Some(ev) = channels.input_rx.recv().await {
-                            println!("  [STREAM INPUT] {ev:?}");
-                        }
-                    });
+                        // Real mouse & keyboard injection
+                        let injector = std::sync::Arc::new(SystemInputInjector::new());
+                        let inj_m = std::sync::Arc::clone(&injector);
+                        tokio::spawn(async move {
+                            while let Some(mv) = channels.mouse_move_rx.recv().await {
+                                let _ = inj_m.inject_mouse_move(mv);
+                            }
+                        });
+                        let inj_k = std::sync::Arc::clone(&injector);
+                        tokio::spawn(async move {
+                            while let Some(ev) = channels.input_rx.recv().await {
+                                let _ = inj_k.inject_reliable_input(ev);
+                            }
+                        });
 
-                    // Clipboard sync echo
-                    let remote_clip = std::sync::Arc::clone(&remote);
-                    tokio::spawn(async move {
-                        while let Some(clip) = channels.clipboard_rx.recv().await {
-                            println!(
-                                "  [STREAM CLIPBOARD] rev={} mime={:?} bytes={}",
-                                clip.revision,
-                                clip.mime,
-                                clip.data.len()
-                            );
-                            let reply = ClipboardSyncMsg::new(
-                                clip.revision + 1,
-                                ClipboardMime::TextUtf8,
-                                format!("host-ack:{}", String::from_utf8_lossy(&clip.data)),
-                            );
-                            let _ = remote_clip.send_clipboard(&reply).await;
-                        }
-                    });
+                        // Real bidirectional OS clipboard sync
+                        let clip_state = std::sync::Arc::new(parking_lot::Mutex::new(SystemClipboard::new()));
+                        let clip_rx = std::sync::Arc::clone(&clip_state);
+                        tokio::spawn(async move {
+                            while let Some(clip) = channels.clipboard_rx.recv().await {
+                                let _ = clip_rx.lock().apply_remote(&clip);
+                            }
+                        });
+                        let clip_remote = std::sync::Arc::clone(&remote);
+                        let mut clip_stop = stop_rx;
+                        tokio::spawn(async move {
+                            let mut tick = tokio::time::interval(Duration::from_millis(350));
+                            loop {
+                                tokio::select! {
+                                    _ = clip_stop.changed() => { if *clip_stop.borrow() { break; } }
+                                    _ = tick.tick() => {
+                                        let chg = clip_state.lock().poll_local_change();
+                                        if let Some(msg) = chg {
+                                            let _ = clip_remote.send_clipboard(&msg).await;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        // Control channel loop
+                        tokio::spawn(async move {
+                            while let Some(msg) = channels.control_rx.recv().await {
+                                println!("  [CONTROL RX] {msg:?}");
+                                match msg {
+                                    AuthControlMsg::RequestKeyframe => {
+                                        keyframe_req.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    AuthControlMsg::SetVideoProfile { width, height, fps, bitrate_kbps, codec } => {
+                                        let p = match codec {
+                                            VideoCodec::Jpeg => VideoEncoderPreference::AdaptiveJpeg,
+                                            _ => VideoEncoderPreference::Auto,
+                                        };
+                                        *profile.lock() = (width as u32, height as u32, fps.max(5), bitrate_kbps.max(300), p);
+                                    }
+                                    AuthControlMsg::SetAudioEnabled { enabled } => {
+                                        audio_on.store(enabled, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    AuthControlMsg::Disconnect { .. } => break,
+                                    _ => {}
+                                }
+                            }
+                            let _ = stop_tx.send(true);
+                        });
+                    } else {
+                        // Diagnostic mode: responds to RequestKeyframe with synthetic frames and logs all events
+                        let remote_ctrl = std::sync::Arc::clone(&remote);
+                        tokio::spawn(async move {
+                            while let Some(msg) = channels.control_rx.recv().await {
+                                println!("  [CONTROL RX] {msg:?}");
+                                if matches!(msg, AuthControlMsg::RequestKeyframe) {
+                                    let fake_frame = vec![0x67u8; 4096];
+                                    let _ = remote_ctrl.send_video_frame(
+                                        1,
+                                        1_000,
+                                        VideoCodec::H264,
+                                        true,
+                                        &fake_frame,
+                                    );
+                                    let _ = remote_ctrl.send_audio_frame(
+                                        1,
+                                        1_000,
+                                        AudioCodec::Opus,
+                                        2,
+                                        48,
+                                        Bytes::from_static(b"opus-realtime-audio-packet"),
+                                    );
+                                }
+                            }
+                        });
+
+                        // MouseMove datagram logger
+                        tokio::spawn(async move {
+                            while let Some(mv) = channels.mouse_move_rx.recv().await {
+                                println!("  [DGRAM MOUSE MOVE] {mv:?}");
+                            }
+                        });
+
+                        // Reliable input logger
+                        tokio::spawn(async move {
+                            while let Some(ev) = channels.input_rx.recv().await {
+                                println!("  [STREAM INPUT] {ev:?}");
+                            }
+                        });
+
+                        // Clipboard sync echo
+                        let remote_clip = std::sync::Arc::clone(&remote);
+                        tokio::spawn(async move {
+                            while let Some(clip) = channels.clipboard_rx.recv().await {
+                                println!(
+                                    "  [STREAM CLIPBOARD] rev={} mime={:?} bytes={}",
+                                    clip.revision,
+                                    clip.mime,
+                                    clip.data.len()
+                                );
+                                let reply = ClipboardSyncMsg::new(
+                                    clip.revision + 1,
+                                    ClipboardMime::TextUtf8,
+                                    format!("host-ack:{}", String::from_utf8_lossy(&clip.data)),
+                                );
+                                let _ = remote_clip.send_clipboard(&reply).await;
+                            }
+                        });
+                    }
 
                     // File transfer receiver
                     tokio::spawn(async move {

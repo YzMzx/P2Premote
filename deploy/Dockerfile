@@ -7,7 +7,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/p2p-proto/Cargo.toml crates/p2p-proto/Cargo.toml
 COPY crates/p2p-server/Cargo.toml crates/p2p-server/Cargo.toml
 COPY crates/p2p-core/Cargo.toml crates/p2p-core/Cargo.toml
+COPY crates/p2p-media/Cargo.toml crates/p2p-media/Cargo.toml
 COPY crates/p2p-cli/Cargo.toml crates/p2p-cli/Cargo.toml
+COPY crates/p2p-desktop/Cargo.toml crates/p2p-desktop/Cargo.toml
 COPY crates ./crates
 
 RUN cargo build --release --locked -p p2p-server -p p2p-cli

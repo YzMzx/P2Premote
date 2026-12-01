@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 p2p-proto = { path = "../p2p-proto" }
 p2p-core = { path = "../p2p-core" }
+p2p-media = { path = "../p2p-media" }
+parking_lot.workspace = true
 tokio.workspace = true
 bytes.workspace = true
 anyhow.workspace = true

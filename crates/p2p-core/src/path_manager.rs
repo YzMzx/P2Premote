@@ -136,6 +136,10 @@ pub struct SessionRouting {
     pub direct_ready_notify: Arc<Notify>,
     pub event_tx: broadcast::Sender<PathEvent>,
     pub created_at: Instant,
+    /// Predictive port-spray targets around peer's reflexive IP:port (for sequential symmetric NATs).
+    pub predictive_targets: Vec<SocketAddr>,
+    /// Pending predictive ping nonces -> send timestamp for accurate RTT upon hit.
+    pub predictive_pings: HashMap<u64, Instant>,
 }
 
 impl SessionRouting {
@@ -293,6 +297,7 @@ impl PathManager {
         session_id: SessionId,
         session_key: SessionKey,
         peer_candidates: &[Candidate],
+        local_candidates: &[Candidate],
         relay: RelayRuntime,
     ) -> (SocketAddr, Arc<Notify>, Arc<Notify>, broadcast::Sender<PathEvent>) {
         let port = self.next_virtual_port.fetch_add(1, Ordering::Relaxed);
@@ -314,13 +319,43 @@ impl PathManager {
             direct_ready_notify: Arc::clone(&direct_ready_notify),
             event_tx: event_tx.clone(),
             created_at: Instant::now(),
+            predictive_targets: Vec::new(),
+            predictive_pings: HashMap::new(),
         };
 
         let mut remote_map = self.remote_udp_to_session.write();
+        let mut excluded_from_predictive = std::collections::HashSet::new();
+        for lc in local_candidates {
+            excluded_from_predictive.insert(lc.addr);
+        }
         for cand in peer_candidates {
             if cand.priority.is_direct() {
                 routing.add_or_get_path(cand.priority, PathRoute::DirectUdp { remote: cand.addr });
                 remote_map.insert(cand.addr, session_id);
+                excluded_from_predictive.insert(cand.addr);
+            }
+        }
+        // Build multi-port predictive spray targets (±1..±16) around peer's public/reflexive IPv4 candidates
+        // to punch through sequential-port symmetric NATs.
+        const PREDICTIVE_PORT_RADIUS: i32 = 16;
+        for cand in peer_candidates {
+            if matches!(
+                cand.priority,
+                PathPriority::UdpNatPunch | PathPriority::PublicIpv4Direct
+            ) && cand.addr.is_ipv4()
+            {
+                let base_port = cand.addr.port() as i32;
+                let ip = cand.addr.ip();
+                for delta in 1..=PREDICTIVE_PORT_RADIUS {
+                    for candidate_port in [base_port + delta, base_port - delta] {
+                        if (1024..=65535).contains(&candidate_port) {
+                            let target = SocketAddr::new(ip, candidate_port as u16);
+                            if excluded_from_predictive.insert(target) {
+                                routing.predictive_targets.push(target);
+                            }
+                        }
+                    }
+                }
             }
         }
         drop(remote_map);
@@ -428,6 +463,43 @@ impl PathManager {
         }
     }
 
+    /// Returns the next round-robin batch of predictive symmetric-NAT punch targets.
+    /// Returns empty once any direct path (P0..P3) is already verified.
+    pub fn predictive_batch(
+        &self,
+        session_id: SessionId,
+        cursor: usize,
+        batch_size: usize,
+    ) -> Vec<SocketAddr> {
+        let sessions = self.sessions.read();
+        let Some(sess) = sessions.get(&session_id) else {
+            return Vec::new();
+        };
+        if sess.paths.iter().any(|p| p.is_healthy() && p.priority.is_direct()) {
+            return Vec::new();
+        }
+        let len = sess.predictive_targets.len();
+        if len == 0 || batch_size == 0 {
+            return Vec::new();
+        }
+        let count = batch_size.min(len);
+        (0..count)
+            .map(|i| sess.predictive_targets[(cursor + i) % len])
+            .collect()
+    }
+
+    /// Records a sent predictive PunchPing nonce so RTT can be computed on hit.
+    pub fn record_predictive_ping(&self, session_id: SessionId, nonce: u64) {
+        if let Some(sess) = self.sessions.write().get_mut(&session_id) {
+            let now = Instant::now();
+            sess.predictive_pings.insert(nonce, now);
+            if sess.predictive_pings.len() > 128 {
+                sess.predictive_pings
+                    .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(5));
+            }
+        }
+    }
+
     /// Record a sent PunchPing on a path so RTT can be computed when PunchPong returns.
     pub fn record_ping_sent(&self, session_id: SessionId, path_id: u32, nonce: u64) {
         if let Some(sess) = self.sessions.write().get_mut(&session_id) {
@@ -494,7 +566,18 @@ impl PathManager {
         let now = Instant::now();
         sess.last_rx_route = Some(route);
 
-        let Some(p) = sess.paths.iter_mut().find(|p| p.route == route) else {
+        let pred_sent = sess.predictive_pings.remove(&nonce);
+        let pid = if let Some(p) = sess.paths.iter().find(|p| p.route == route) {
+            p.path_id
+        } else if let PathRoute::DirectUdp { remote } = route {
+            // Dynamic promotion of a predictive multi-port NAT punch hit!
+            info!(session = ?session_id, %remote, "predictive multi-port NAT punch hit!");
+            sess.add_or_get_path(PathPriority::UdpNatPunch, route)
+        } else {
+            return;
+        };
+
+        let Some(p) = sess.paths.iter_mut().find(|p| p.path_id == pid) else {
             return;
         };
 
@@ -504,6 +587,7 @@ impl PathManager {
         let rtt_ms = p
             .pending_pings
             .remove(&nonce)
+            .or(pred_sent)
             .map(|sent| now.duration_since(sent).as_secs_f64() * 1000.0)
             .unwrap_or(1.0);
 

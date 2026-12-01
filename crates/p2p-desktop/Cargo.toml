@@ -1,0 +1,24 @@
+[package]
+name = "p2p-desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+p2p-proto = { path = "../p2p-proto" }
+p2p-core = { path = "../p2p-core" }
+p2p-media = { path = "../p2p-media" }
+tokio.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+hex.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+winit = "0.30"
+wgpu = "24"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+pollster = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }

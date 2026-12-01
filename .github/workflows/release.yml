@@ -141,7 +141,12 @@ jobs:
         if: matrix.platform == 'linux-x86_64' || matrix.platform == 'windows-x86_64' || matrix.platform == 'macos-aarch64'
         run: cargo test --workspace --locked
 
-      - name: Build release binaries
+      - name: Build release binaries (desktop + server)
+        if: matrix.platform != 'linux-aarch64'
+        run: cargo build --release --locked --target ${{ matrix.target }} -p p2p-server -p p2p-cli -p p2p-desktop
+
+      - name: Build release binaries (headless linux-aarch64 server + cli)
+        if: matrix.platform == 'linux-aarch64'
         run: cargo build --release --locked --target ${{ matrix.target }} -p p2p-server -p p2p-cli
 
       - name: Package release archive (Unix)
@@ -157,6 +162,10 @@ jobs:
           cp "target/${{ matrix.target }}/release/p2p-server" "${STAGE}/"
           cp "target/${{ matrix.target }}/release/p2p-cli" "${STAGE}/"
           chmod +x "${STAGE}/p2p-server" "${STAGE}/p2p-cli"
+          if [[ -f "target/${{ matrix.target }}/release/p2p-desktop" ]]; then
+            cp "target/${{ matrix.target }}/release/p2p-desktop" "${STAGE}/"
+            chmod +x "${STAGE}/p2p-desktop"
+          fi
 
           cp README.md "${STAGE}/"
           cp docs/protocol.md "${STAGE}/docs/"
@@ -178,6 +187,7 @@ jobs:
 
           Copy-Item "target/${{ matrix.target }}/release/p2p-server.exe" $stage
           Copy-Item "target/${{ matrix.target }}/release/p2p-cli.exe" $stage
+          Copy-Item "target/${{ matrix.target }}/release/p2p-desktop.exe" $stage
           Copy-Item "README.md" $stage
           Copy-Item "docs/protocol.md" (Join-Path $stage "docs")
           Copy-Item "deploy/*" (Join-Path $stage "deploy") -Recurse -Force

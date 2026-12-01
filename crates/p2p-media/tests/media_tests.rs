@@ -1,0 +1,97 @@
+use p2p_media::video_codec::{nv12_to_rgba, rgba_to_nv12};
+use p2p_media::{
+    AutoVideoDecoder, AutoVideoEncoder, CapturedFrame, ScreenCapturer, VideoEncoderPreference,
+};
+use p2p_proto::app::VideoCodec;
+
+fn make_gradient_frame(w: u32, h: u32) -> CapturedFrame {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i] = ((x * 255) / w) as u8;
+            rgba[i + 1] = ((y * 255) / h) as u8;
+            rgba[i + 2] = 140;
+            rgba[i + 3] = 255;
+        }
+    }
+    CapturedFrame {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
+#[test]
+fn adaptive_jpeg_encode_decode_roundtrip() {
+    let frame = make_gradient_frame(640, 360);
+    let mut enc = AutoVideoEncoder::new(VideoEncoderPreference::AdaptiveJpeg, 4000, 30);
+    let pkt = enc.encode(&frame).unwrap().expect("jpeg must produce packet");
+    assert_eq!(pkt.codec, VideoCodec::Jpeg);
+    assert!(pkt.is_keyframe);
+    assert!(!pkt.data.is_empty());
+
+    let mut dec = AutoVideoDecoder::new();
+    let decoded = dec
+        .decode(pkt.codec, &pkt.data)
+        .unwrap()
+        .expect("jpeg must decode");
+    assert_eq!(decoded.width, 640);
+    assert_eq!(decoded.height, 360);
+    assert_eq!(decoded.rgba.len(), 640 * 360 * 4);
+}
+
+#[test]
+fn nv12_roundtrip_preserves_dimensions_and_colors() {
+    let frame = make_gradient_frame(128, 64);
+    let mut nv12 = Vec::new();
+    rgba_to_nv12(&frame.rgba, 128, 64, &mut nv12);
+    assert_eq!(nv12.len(), 128 * 64 * 3 / 2);
+
+    let rgba = nv12_to_rgba(&nv12, 128, 64, 128);
+    assert_eq!(rgba.len(), 128 * 64 * 4);
+    let mid = (32 * 128 + 64) * 4;
+    assert!((rgba[mid] as i32 - frame.rgba[mid] as i32).abs() < 16);
+    assert!((rgba[mid + 1] as i32 - frame.rgba[mid + 1] as i32).abs() < 16);
+    assert!((rgba[mid + 2] as i32 - frame.rgba[mid + 2] as i32).abs() < 16);
+}
+
+#[test]
+fn auto_encoder_and_decoder_work_end_to_end() {
+    let frame = make_gradient_frame(640, 360);
+    let mut enc = AutoVideoEncoder::new(VideoEncoderPreference::Auto, 3000, 30);
+    let mut dec = AutoVideoDecoder::new();
+
+    let mut decoded_any = false;
+    for _ in 0..16 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        if let Some(pkt) = enc.encode(&frame).unwrap() {
+            println!("Encoded packet: codec={:?} keyframe={} bytes={} backend={} hw_err={:?}", pkt.codec, pkt.is_keyframe, pkt.data.len(), enc.active_codec_name(), enc.last_hw_error());
+            if let Some(out) = dec.decode(pkt.codec, &pkt.data).unwrap() {
+                assert_eq!(out.width, 640);
+                assert_eq!(out.height, 360);
+                decoded_any = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        decoded_any,
+        "AutoVideoEncoder ({}) + AutoVideoDecoder must produce a decoded frame",
+        enc.active_codec_name()
+    );
+}
+
+#[test]
+fn screen_capturer_initializes_and_downscales() {
+    let f = make_gradient_frame(1920, 1080).downscale_if_needed(1280, 720);
+    assert_eq!(f.width, 1280);
+    assert_eq!(f.height, 720);
+    if let Ok(mut cap) = ScreenCapturer::new(0) {
+        println!("ScreenCapturer backend: {}", cap.backend_name());
+        if let Ok(Some(real_frame)) = cap.capture_frame() {
+            println!("Captured real desktop frame: {}x{}", real_frame.width, real_frame.height);
+            assert!(real_frame.width > 0 && real_frame.height > 0);
+        }
+    }
+}

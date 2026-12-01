@@ -48,6 +48,7 @@ pub enum VideoCodec {
     H265 = 2,
     Av1 = 3,
     Vp9 = 4,
+    Jpeg = 5,
     RawRgba = 10,
 }
 
@@ -59,6 +60,7 @@ impl TryFrom<u8> for VideoCodec {
             2 => Ok(Self::H265),
             3 => Ok(Self::Av1),
             4 => Ok(Self::Vp9),
+            5 => Ok(Self::Jpeg),
             10 => Ok(Self::RawRgba),
             _ => Err(ProtoError::InvalidField("video_codec")),
         }

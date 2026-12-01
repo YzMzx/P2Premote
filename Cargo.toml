@@ -4,7 +4,9 @@ members = [
     "crates/p2p-proto",
     "crates/p2p-server",
     "crates/p2p-core",
+    "crates/p2p-media",
     "crates/p2p-cli",
+    "crates/p2p-desktop",
 ]
 
 [workspace.package]

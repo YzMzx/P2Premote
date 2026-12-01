@@ -18,9 +18,12 @@ pub enum NatProfile {
     FullCone,
     /// Port-Restricted Cone NAT — fixed WAN port, but only (ip, port) pairs we have sent to may reply.
     PortRestrictedCone,
-    /// Symmetric NAT — allocates a brand-new WAN port for every distinct destination (ip, port)
-    /// AND enforces port-restricted filtering.
+    /// Symmetric NAT (random port allocation) — allocates a brand-new unpredictable WAN port
+    /// for every distinct destination (ip, port) AND enforces port-restricted filtering.
     Symmetric,
+    /// Sequential-port Symmetric NAT — allocates a new WAN port for each distinct destination
+    /// at a fixed linear stride (+stride), common in carrier/enterprise NATs.
+    SymmetricSequential { stride: u16 },
     /// Enterprise firewall blocking 100% of UDP traffic (forces P5 TCP/TLS Relay).
     UdpBlocked,
 }
@@ -50,6 +53,8 @@ pub struct SimNatTransport {
     any_outbound_sent: Arc<AtomicBool>,
     /// For Symmetric NAT: per-destination dedicated WAN socket.
     sym_sockets: Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>>,
+    /// Next sequential port cursor for SymmetricSequential profile.
+    next_seq_port: Arc<tokio::sync::Mutex<u16>>,
     /// Server UDP addresses (probe + UDP relay) exempted from `block_direct_peers`.
     server_addrs: Arc<HashSet<SocketAddr>>,
     controls: Arc<NatFaultControls>,
@@ -72,7 +77,10 @@ impl SimNatTransport {
         let (tx_chan, rx_chan) = mpsc::channel::<(Vec<u8>, SocketAddr)>(2048);
 
         // Spawn ingress reader on primary WAN socket (for PublicDirect, FullCone, PortRestrictedCone).
-        if !matches!(profile, NatProfile::Symmetric | NatProfile::UdpBlocked) {
+        if !matches!(
+            profile,
+            NatProfile::Symmetric | NatProfile::SymmetricSequential { .. } | NatProfile::UdpBlocked
+        ) {
             let sock = Arc::clone(&primary_wan);
             let allowed = Arc::clone(&allowed_peers);
             let any_sent = Arc::clone(&any_outbound_sent);
@@ -82,8 +90,10 @@ impl SimNatTransport {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
-                    let Ok((n, src)) = sock.recv_from(&mut buf).await else {
-                        break;
+                    let (n, src) = match sock.recv_from(&mut buf).await {
+                        Ok(v) => v,
+                        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                        Err(_) => break,
                     };
                     if ctrl.block_all_udp.load(Ordering::Relaxed) {
                         continue;
@@ -95,7 +105,9 @@ impl SimNatTransport {
                         NatProfile::PublicDirect => true,
                         NatProfile::FullCone => any_sent.load(Ordering::Relaxed),
                         NatProfile::PortRestrictedCone => allowed.read().contains(&src),
-                        NatProfile::Symmetric | NatProfile::UdpBlocked => false,
+                        NatProfile::Symmetric
+                        | NatProfile::SymmetricSequential { .. }
+                        | NatProfile::UdpBlocked => false,
                     };
                     if permitted {
                         let _ = tx.try_send((buf[..n].to_vec(), src));
@@ -112,6 +124,7 @@ impl SimNatTransport {
             allowed_peers,
             any_outbound_sent,
             sym_sockets: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_seq_port: Arc::new(tokio::sync::Mutex::new(0)),
             server_addrs: server_set,
             controls,
             rx_chan: tokio::sync::Mutex::new(rx_chan),
@@ -132,9 +145,67 @@ impl SimNatTransport {
         if let Some(sock) = map.get(&dst) {
             return Ok(Arc::clone(sock));
         }
-        let sock = Arc::new(
-            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?,
-        );
+        let raw_sock = match self.profile {
+            NatProfile::SymmetricSequential { stride } => {
+                let mut cursor = self.next_seq_port.lock().await;
+                let step = stride.max(1);
+                if *cursor == 0 {
+                    // Pick a random base port with free +step..+(step*4) headroom
+                    let mut chosen = None;
+                    for _ in 0..32 {
+                        let base: u16 = 30_000 + (rand::random::<u16>() % 20_000);
+                        if let Ok(s) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base)).await {
+                            *cursor = base.saturating_add(step);
+                            chosen = Some(s);
+                            break;
+                        }
+                    }
+                    match chosen {
+                        Some(s) => s,
+                        None => UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?,
+                    }
+                } else {
+                    let mut bound = None;
+                    let mut p = *cursor;
+                    for _ in 0..16 {
+                        if let Ok(s) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)).await {
+                            *cursor = p.saturating_add(step);
+                            bound = Some(s);
+                            break;
+                        }
+                        p = p.saturating_add(1);
+                    }
+                    match bound {
+                        Some(s) => s,
+                        None => UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?,
+                    }
+                }
+            }
+            NatProfile::Symmetric => {
+                // Bind a widely-spaced random ephemeral port so predictive ±16 spray cannot accidentally collide
+                let mut bound = None;
+                for _ in 0..32 {
+                    let port: u16 = 25_000 + (rand::random::<u16>() % 30_000);
+                    let far_from_existing = map.values().all(|s| {
+                        s.local_addr()
+                            .map(|a| a.port().abs_diff(port) > 200)
+                            .unwrap_or(true)
+                    });
+                    if far_from_existing {
+                        if let Ok(s) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).await {
+                            bound = Some(s);
+                            break;
+                        }
+                    }
+                }
+                match bound {
+                    Some(s) => s,
+                    None => UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?,
+                }
+            }
+            _ => UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?,
+        };
+        let sock = Arc::new(raw_sock);
         let sock_reader = Arc::clone(&sock);
         let tx = self.tx_chan.clone();
         let ctrl = Arc::clone(&self.controls);
@@ -142,8 +213,10 @@ impl SimNatTransport {
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
-                let Ok((n, src)) = sock_reader.recv_from(&mut buf).await else {
-                    break;
+                let (n, src) = match sock_reader.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => break,
                 };
                 if ctrl.block_all_udp.load(Ordering::Relaxed) {
                     continue;
@@ -196,7 +269,7 @@ impl UdpTransport for SimNatTransport {
                     self.allowed_peers.write().insert(target);
                     self.primary_wan.send_to(&data, target).await
                 }
-                NatProfile::Symmetric => {
+                NatProfile::Symmetric | NatProfile::SymmetricSequential { .. } => {
                     let sock = self.get_or_create_sym_socket(target).await?;
                     sock.send_to(&data, target).await
                 }

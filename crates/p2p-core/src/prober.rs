@@ -46,6 +46,7 @@ pub fn spawn_session_prober(
 
         let start = Instant::now();
         let mut tick_count: u64 = 0;
+        let mut predictive_cursor: usize = 0;
 
         loop {
             let Some((session_key, relay, paths)) = path_manager.paths_for_probe(session_id) else {
@@ -106,6 +107,29 @@ pub fn spawn_session_prober(
                 if mux.send_via_route(session_id, route, &relay, bytes) {
                     path_manager.record_ping_sent(session_id, path_id, nonce);
                     trace!(?session_id, path_id, %priority, ?route, "sent PunchPing");
+                }
+            }
+
+            // Multi-port predictive NAT punch spray (activates after 160ms if exact-port direct hasn't verified)
+            if tick_count >= 4 && (tick_count < 28 || tick_count % 2 == 0) {
+                let batch = path_manager.predictive_batch(session_id, predictive_cursor, 8);
+                if !batch.is_empty() {
+                    predictive_cursor = predictive_cursor.wrapping_add(batch.len());
+                    for target in batch {
+                        let nonce: u64 = rand::random();
+                        let ping = PathControlPacket {
+                            kind: PathControlKind::PunchPing,
+                            priority: p2p_proto::priority::PathPriority::UdpNatPunch,
+                            session_id,
+                            path_id: 0,
+                            nonce,
+                            timestamp_ms: elapsed_ms,
+                        };
+                        let bytes = ping.encode_signed(&session_key).to_vec();
+                        if mux.send_udp_raw(target, bytes) {
+                            path_manager.record_predictive_ping(session_id, nonce);
+                        }
+                    }
                 }
             }
 
