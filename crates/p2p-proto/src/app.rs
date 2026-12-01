@@ -9,6 +9,7 @@ pub const DGRAM_TAG_VIDEO: u8 = 0x01;
 pub const DGRAM_TAG_AUDIO: u8 = 0x02;
 pub const DGRAM_TAG_MOUSE_MOVE: u8 = 0x03;
 pub const DGRAM_TAG_NET_PROBE: u8 = 0x04;
+pub const DGRAM_TAG_CURSOR: u8 = 0x05;
 
 pub const MAX_AUTH_CTRL_FRAME: usize = 65_536;
 pub const MAX_INPUT_FRAME: usize = 256;
@@ -146,6 +147,14 @@ pub enum AppDatagram {
         peer_rx_ts_us: u64,
         padding_len: u16,
     },
+    /// Ultra-low-latency hardware pointer position & visibility (Host -> Client, 14 bytes).
+    CursorState {
+        seq: u32,
+        visible: bool,
+        x_norm: u16,
+        y_norm: u16,
+        shape_id: u32,
+    },
 }
 
 impl AppDatagram {
@@ -221,6 +230,22 @@ impl AppDatagram {
                 out.extend_from_slice(&peer_rx_ts_us.to_be_bytes());
                 out.extend_from_slice(&(pad as u16).to_be_bytes());
                 out.resize(24 + pad, 0u8);
+                Bytes::from(out)
+            }
+            Self::CursorState {
+                seq,
+                visible,
+                x_norm,
+                y_norm,
+                shape_id,
+            } => {
+                let mut out = Vec::with_capacity(14);
+                out.push(DGRAM_TAG_CURSOR);
+                out.extend_from_slice(&seq.to_be_bytes());
+                out.push(u8::from(*visible));
+                out.extend_from_slice(&x_norm.to_be_bytes());
+                out.extend_from_slice(&y_norm.to_be_bytes());
+                out.extend_from_slice(&shape_id.to_be_bytes());
                 Bytes::from(out)
             }
         }
@@ -321,6 +346,21 @@ impl AppDatagram {
                     send_ts_us,
                     peer_rx_ts_us,
                     padding_len,
+                })
+            }
+            DGRAM_TAG_CURSOR => {
+                if data.len() < 14 {
+                    return Err(ProtoError::TooShort {
+                        expected: 14,
+                        actual: data.len(),
+                    });
+                }
+                Ok(Self::CursorState {
+                    seq: u32::from_be_bytes(data[1..5].try_into().unwrap()),
+                    visible: data[5] != 0,
+                    x_norm: u16::from_be_bytes([data[6], data[7]]),
+                    y_norm: u16::from_be_bytes([data[8], data[9]]),
+                    shape_id: u32::from_be_bytes(data[10..14].try_into().unwrap()),
                 })
             }
             other => Err(ProtoError::InvalidKind(other)),
@@ -490,6 +530,15 @@ pub enum AuthControlMsg {
     ControlNotice {
         code: String,
         message: String,
+    },
+    /// Hardware pointer RGBA bitmap update (RLE-compressed hex, sent only when cursor shape changes).
+    CursorShape {
+        shape_id: u32,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba_rle_hex: String,
     },
     Disconnect {
         reason: String,
@@ -1120,4 +1169,50 @@ pub async fn read_video_stream_frame<R: AsyncRead + Unpin>(
         is_keyframe,
         payload: Bytes::from(buf),
     })
+}
+
+/// Compact RGBA8888 pixel-run RLE encoder for hardware cursor bitmaps.
+/// Format: repeated `[run_len: u8 (1..=255), r, g, b, a]` (compresses typical 32x32 cursors by ~6-10x).
+pub fn encode_rgba_rle(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 4);
+    let mut iter = rgba.chunks_exact(4);
+    let Some(first) = iter.next() else {
+        return out;
+    };
+    let mut cur = [first[0], first[1], first[2], first[3]];
+    let mut count: u8 = 1;
+    for px in iter {
+        let p = [px[0], px[1], px[2], px[3]];
+        if p == cur && count < 255 {
+            count += 1;
+        } else {
+            out.push(count);
+            out.extend_from_slice(&cur);
+            cur = p;
+            count = 1;
+        }
+    }
+    out.push(count);
+    out.extend_from_slice(&cur);
+    out
+}
+
+/// Decodes `encode_rgba_rle` back into RGBA8888 bytes bounded by `max_pixels`.
+pub fn decode_rgba_rle(rle: &[u8], max_pixels: usize) -> Result<Vec<u8>, ProtoError> {
+    if rle.len() % 5 != 0 {
+        return Err(ProtoError::InvalidField("cursor_rle_len"));
+    }
+    let mut out = Vec::with_capacity(max_pixels.min(64 * 64) * 4);
+    let mut pixels = 0usize;
+    for chunk in rle.chunks_exact(5) {
+        let count = chunk[0] as usize;
+        if count == 0 || pixels + count > max_pixels {
+            return Err(ProtoError::InvalidField("cursor_rle_bounds"));
+        }
+        pixels += count;
+        for _ in 0..count {
+            out.extend_from_slice(&chunk[1..5]);
+        }
+    }
+    Ok(out)
 }

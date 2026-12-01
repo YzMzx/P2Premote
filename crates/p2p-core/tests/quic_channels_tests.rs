@@ -200,6 +200,16 @@ async fn test_tls13_mtls_and_all_8_quic_channels_end_to_end() {
     assert_eq!(mv4.seq, 4);
     assert_eq!(mv4.mode, MouseMoveMode::RelativeDelta);
 
+    // 4b. Hardware Cursor Position (Host -> Client over 14-byte QUIC Datagram)
+    host.send_cursor_state(1, true, 12345, 54321, 3).unwrap();
+    let rx_cur = tokio::time::timeout(Duration::from_secs(2), client_ch.cursor_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_cur.seq, 1);
+    assert!(rx_cur.visible);
+    assert_eq!((rx_cur.x_norm, rx_cur.y_norm, rx_cur.shape_id), (12345, 54321, 3));
+
     // 5. Network Probe (Client -> Host -> Client automatic ACK over QUIC Datagram)
     let probe_res = client
         .probe_network(256, Duration::from_secs(2))

@@ -1,4 +1,4 @@
-use crate::capture::CapturedFrame;
+use crate::capture::{CapturedFrame, DxgiDeviceContext, GpuNv12Frame};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use p2p_proto::app::VideoCodec;
@@ -127,6 +127,10 @@ pub struct AutoVideoEncoder {
     fps: u8,
     jpeg: AdaptiveJpegEncoder,
     #[cfg(target_os = "windows")]
+    dxgi_ctx: Option<DxgiDeviceContext>,
+    #[cfg(target_os = "windows")]
+    d3d11_failed: bool,
+    #[cfg(target_os = "windows")]
     mf_h264: Option<win_mf::MfH264Encoder>,
     #[cfg(target_os = "windows")]
     mf_failed: bool,
@@ -143,12 +147,54 @@ impl AutoVideoEncoder {
             fps: fps.max(1),
             jpeg: AdaptiveJpegEncoder::new(bitrate_kbps, fps),
             #[cfg(target_os = "windows")]
+            dxgi_ctx: None,
+            #[cfg(target_os = "windows")]
+            d3d11_failed: false,
+            #[cfg(target_os = "windows")]
             mf_h264: None,
             #[cfg(target_os = "windows")]
             mf_failed: false,
             #[cfg(target_os = "windows")]
             mf_error: None,
             force_keyframe_next: true,
+        }
+    }
+
+    /// Attaches the shared DXGI/D3D11 `IMFDXGIDeviceManager` so HW H.264 MFTs run in
+    /// full GPU-resident zero-copy mode (`VideoProcessorBlt -> MFCreateDXGISurfaceBuffer`).
+    pub fn attach_dxgi_manager(&mut self, ctx: DxgiDeviceContext) {
+        #[cfg(target_os = "windows")]
+        {
+            self.dxgi_ctx = Some(ctx);
+            self.d3d11_failed = false;
+            self.mf_failed = false;
+            self.mf_h264 = None;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = ctx;
+        }
+    }
+
+    /// Returns `true` if the encoder can consume GPU-resident NV12 textures directly (zero PCIe readback).
+    pub fn wants_gpu_nv12(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            let want_h264 = matches!(
+                self.preference,
+                VideoEncoderPreference::Auto | VideoEncoderPreference::H264Hardware
+            );
+            if !want_h264 || self.mf_failed || self.d3d11_failed || self.dxgi_ctx.is_none() {
+                return false;
+            }
+            match &self.mf_h264 {
+                Some(enc) => enc.is_d3d11_zero_copy(),
+                None => true,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
         }
     }
 
@@ -208,6 +254,46 @@ impl AutoVideoEncoder {
             }
         }
         "Adaptive JPEG (Pure Rust)"
+    }
+
+    /// Encodes a GPU-resident BT.709 NV12 texture directly via `MFCreateDXGISurfaceBuffer`
+    /// (zero PCIe readback, zero CPU pixel conversion). Returns `Ok(vec![])` and disables GPU-direct
+    /// mode automatically if the active MFT does not accept D3D11 surface samples.
+    pub fn encode_gpu_nv12_packets(
+        &mut self,
+        frame: &GpuNv12Frame,
+    ) -> Result<Vec<EncodedVideoPacket>> {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.wants_gpu_nv12() {
+                return Ok(Vec::new());
+            }
+            self.ensure_mf_initialized(frame.width, frame.height);
+            let Some(ref mut enc) = self.mf_h264 else {
+                self.d3d11_failed = true;
+                return Ok(Vec::new());
+            };
+            if !enc.is_d3d11_zero_copy() {
+                self.d3d11_failed = true;
+                return Ok(Vec::new());
+            }
+            let force_idr = std::mem::take(&mut self.force_keyframe_next);
+            match enc.encode_d3d11_nv12(&frame.texture, force_idr) {
+                Ok(pkts) => return Ok(pkts),
+                Err(err) => {
+                    warn!(%err, "D3D11 zero-copy H.264 encode failed; falling back to GPU-scaled staging H.264/JPEG");
+                    self.mf_error = Some(err.to_string());
+                    self.d3d11_failed = true;
+                    self.mf_h264 = None;
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = frame;
+            Ok(Vec::new())
+        }
     }
 
     /// Encodes a tightly-packed BGRA8888 frame (zero RGBA swizzle) and returns all emitted packets.
@@ -284,7 +370,18 @@ impl AutoVideoEncoder {
         if !needs_init {
             return;
         }
-        match win_mf::MfH264Encoder::new(width, height, self.fps as u32, self.bitrate_kbps * 1000) {
+        let dxgi_opt = if self.d3d11_failed {
+            None
+        } else {
+            self.dxgi_ctx.as_ref()
+        };
+        match win_mf::MfH264Encoder::new(
+            width,
+            height,
+            self.fps as u32,
+            self.bitrate_kbps * 1000,
+            dxgi_opt,
+        ) {
             Ok(enc) => {
                 info!(
                     backend = enc.name(),
@@ -428,7 +525,7 @@ pub fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, out: &mut Vec<u8>)
 
 /// Fast BT.601 NV12 -> RGBA8888 converter.
 pub fn nv12_to_rgba(nv12: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
-    nv12_to_rgba_inner(nv12, width, height, stride, stride * height)
+    nv12_to_rgba_inner(nv12, width, height, stride, stride * height, false)
 }
 
 fn nv12_to_rgba_inner(
@@ -437,11 +534,19 @@ fn nv12_to_rgba_inner(
     disp_h: usize,
     stride: usize,
     uv_offset: usize,
+    is_bt709: bool,
 ) -> Vec<u8> {
     let mut rgba = vec![255u8; disp_w * disp_h * 4];
     if nv12.len() < uv_offset + stride * (disp_h / 2) || stride < disp_w {
         return rgba;
     }
+
+    // Limited-range 16..235 -> Full RGB: BT.709 vs BT.601 fixed-point coefficients (>> 8)
+    let (cr_r, cb_g, cr_g, cb_b) = if is_bt709 {
+        (459, -55, -136, 541)
+    } else {
+        (409, -100, -208, 516)
+    };
 
     for y in 0..disp_h {
         let y_row = &nv12[y * stride..y * stride + disp_w];
@@ -456,9 +561,9 @@ fn nv12_to_rgba_inner(
         {
             let u = uv_pair[0] as i32 - 128;
             let v = uv_pair[1] as i32 - 128;
-            let r_off = 409 * v + 128;
-            let g_off = -100 * u - 208 * v + 128;
-            let b_off = 516 * u + 128;
+            let r_off = cr_r * v + 128;
+            let g_off = cb_g * u + cr_g * v + 128;
+            let b_off = cb_b * u + 128;
 
             let c0 = 298 * (y_pair[0] as i32 - 16).max(0);
             dst_pair[0] = ((c0 + r_off) >> 8).clamp(0, 255) as u8;
@@ -482,27 +587,32 @@ mod win_mf {
         bgra_to_nv12, nv12_to_rgba, nv12_to_rgba_inner, rgba_to_nv12, DecodedVideoFrame,
         EncodedVideoPacket,
     };
+    use crate::capture::DxgiDeviceContext;
     use anyhow::{anyhow, Result};
     use bytes::Bytes;
     use p2p_proto::app::VideoCodec;
     use std::sync::Once;
     use tracing::debug;
     use windows::core::{Interface, GUID, VARIANT};
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     use windows::Win32::Media::MediaFoundation::{
-        eAVEncCommonRateControlMode_CBR, ICodecAPI, IMFActivate, IMFMediaBuffer,
-        IMFMediaEventGenerator, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
-        MFCreateSample, MFMediaType_Video, MFStartup, MFTEnumEx, MFVideoArea, MFVideoFormat_H264,
-        MFVideoFormat_NV12, METransformHaveOutput, METransformNeedInput,
-        MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFSTARTUP_NOSOCKET, MF_E_NO_EVENTS_AVAILABLE,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
-        MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-        MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+        eAVEncCommonRateControlMode_CBR, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager,
+        IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateDXGISurfaceBuffer,
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+        MFNominalRange_16_235, MFStartup, MFTEnumEx, MFVideoArea, MFVideoFormat_H264,
+        MFVideoFormat_NV12, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709,
+        METransformHaveOutput, METransformNeedInput, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+        MFSTARTUP_NOSOCKET, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_EVENT_FLAG_NO_WAIT,
+        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+        MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+        MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
         MF_VERSION, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
         MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
-        MFT_REGISTER_TYPE_INFO, CODECAPI_AVEncCommonMeanBitRate,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_INFO, MFT_REGISTER_TYPE_INFO, CODECAPI_AVEncCommonMeanBitRate,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
     };
@@ -640,6 +750,9 @@ mod win_mf {
         mft: IMFTransform,
         codec_api: Option<ICodecAPI>,
         event_gen: Option<IMFMediaEventGenerator>,
+        /// Holds a COM reference to the bound `IMFDXGIDeviceManager` while D3D11 zero-copy mode is active.
+        _d3d_manager: Option<IMFDXGIDeviceManager>,
+        d3d11_bound: bool,
         input_tokens: usize,
         width: u32,
         height: u32,
@@ -650,7 +763,13 @@ mod win_mf {
     }
 
     impl MfH264Encoder {
-        pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
+        pub fn new(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            dxgi_ctx: Option<&DxgiDeviceContext>,
+        ) -> Result<Self> {
             let candidates = enumerate_candidate_mfts(
                 MFT_CATEGORY_VIDEO_ENCODER,
                 MFVideoFormat_NV12,
@@ -662,7 +781,7 @@ mod win_mf {
 
             let mut last_err: Option<anyhow::Error> = None;
             for (idx, (mft, is_hw)) in candidates.into_iter().enumerate() {
-                match Self::configure_mft(mft, is_hw, width, height, fps, bitrate_bps) {
+                match Self::configure_mft(mft, is_hw, width, height, fps, bitrate_bps, dxgi_ctx) {
                     Ok(enc) => return Ok(enc),
                     Err(err) => {
                         debug!(
@@ -686,8 +805,34 @@ mod win_mf {
             height: u32,
             fps: u32,
             bitrate_bps: u32,
+            dxgi_ctx: Option<&DxgiDeviceContext>,
         ) -> Result<Self> {
             unsafe {
+                // Bind IMFDXGIDeviceManager BEFORE media-type negotiation when MFT advertises MF_SA_D3D11_AWARE.
+                let mut d3d11_bound = false;
+                let mut d3d_manager: Option<IMFDXGIDeviceManager> = None;
+                if is_hw {
+                    if let Some(ctx) = dxgi_ctx {
+                        let d3d_aware = mft
+                            .GetAttributes()
+                            .ok()
+                            .and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).ok())
+                            .unwrap_or(0)
+                            != 0;
+                        if d3d_aware {
+                            let mgr_ptr = ctx.manager.as_raw() as usize;
+                            if mft
+                                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_ptr)
+                                .is_ok()
+                            {
+                                d3d11_bound = true;
+                                d3d_manager = Some(ctx.manager.clone());
+                                debug!("bound IMFDXGIDeviceManager to HW H.264 MFT (GPU zero-copy enabled)");
+                            }
+                        }
+                    }
+                }
+
                 let codec_api = mft.cast::<ICodecAPI>().ok();
 
                 // Configure real-time low-latency zero-B-frame properties via ICodecAPI before type negotiation.
@@ -712,6 +857,11 @@ mod win_mf {
                 out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
                 out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps.max(1), 1))?;
                 out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_PROFILE_BASELINE)?;
+                if d3d11_bound {
+                    let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                    let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                    let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                }
                 mft.SetOutputType(0, &out_type, 0)?;
 
                 let in_type = MFCreateMediaType()?;
@@ -720,12 +870,16 @@ mod win_mf {
                 in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MF_VIDEO_INTERLACE_PROGRESSIVE)?;
                 in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
                 in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps.max(1), 1))?;
+                if d3d11_bound {
+                    let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                    let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                    let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                }
                 mft.SetInputType(0, &in_type, 0)?;
 
                 if let Ok(attrs) = mft.GetAttributes() {
                     let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
                 }
-                // Re-apply ICodecAPI low-latency / bitrate after media types are locked (some HW MFTs require this).
                 if let Some(ref api) = codec_api {
                     let v_low_lat = VARIANT::from(true);
                     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_low_lat);
@@ -756,12 +910,18 @@ mod win_mf {
                     mft,
                     codec_api,
                     event_gen,
+                    _d3d_manager: d3d_manager,
+                    d3d11_bound,
                     input_tokens: 0,
                     width,
                     height,
                     fps: fps.max(1),
                     frame_idx: 0,
-                    nv12_buf: Vec::with_capacity((width as usize) * (height as usize) * 3 / 2),
+                    nv12_buf: if d3d11_bound {
+                        Vec::new()
+                    } else {
+                        Vec::with_capacity((width as usize) * (height as usize) * 3 / 2)
+                    },
                     is_hw,
                 })
             }
@@ -775,8 +935,14 @@ mod win_mf {
             self.height
         }
 
+        pub fn is_d3d11_zero_copy(&self) -> bool {
+            self.d3d11_bound
+        }
+
         pub fn name(&self) -> &'static str {
-            if self.is_hw {
+            if self.d3d11_bound {
+                "Windows MF H.264 (GPU Zero-Copy)"
+            } else if self.is_hw {
                 "Windows MediaFoundation H.264 (HW)"
             } else {
                 "Windows MediaFoundation H.264 (SW)"
@@ -820,17 +986,29 @@ mod win_mf {
             self.encode_current_nv12(force_keyframe)
         }
 
-        fn encode_current_nv12(&mut self, force_keyframe: bool) -> Result<Vec<EncodedVideoPacket>> {
+        /// Feeds a GPU-resident D3D11 NV12 texture directly to the HW H.264 MFT using
+        /// `MFCreateDXGISurfaceBuffer` — zero PCIe readback and zero CPU pixel copy.
+        pub fn encode_d3d11_nv12(
+            &mut self,
+            texture: &ID3D11Texture2D,
+            force_keyframe: bool,
+        ) -> Result<Vec<EncodedVideoPacket>> {
             unsafe {
-                // Request IDR cleanly via ICodecAPI (NEVER use MFT_MESSAGE_COMMAND_FLUSH on async HW MFTs,
-                // which invalidates METransformNeedInput tokens and causes MF_E_NOTACCEPTING!).
-                if force_keyframe && self.frame_idx > 0 {
-                    if let Some(ref api) = self.codec_api {
-                        let v_idr = VARIANT::from(1u32);
-                        let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_idr);
+                let sample = MFCreateSample()?;
+                let buffer: IMFMediaBuffer =
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
+                if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
+                    if let Ok(len) = buf2d.GetContiguousLength() {
+                        let _ = buffer.SetCurrentLength(len);
                     }
                 }
+                sample.AddBuffer(&buffer)?;
+                self.submit_sample(sample, force_keyframe)
+            }
+        }
 
+        fn encode_current_nv12(&mut self, force_keyframe: bool) -> Result<Vec<EncodedVideoPacket>> {
+            unsafe {
                 let sample = MFCreateSample()?;
                 let buffer = MFCreateMemoryBuffer(self.nv12_buf.len() as u32)?;
                 let mut ptr: *mut u8 = std::ptr::null_mut();
@@ -839,13 +1017,30 @@ mod win_mf {
                 buffer.Unlock()?;
                 buffer.SetCurrentLength(self.nv12_buf.len() as u32)?;
                 sample.AddBuffer(&buffer)?;
+                self.submit_sample(sample, force_keyframe)
+            }
+        }
 
-                let dur_100ns = 10_000_000i64 / (self.fps.max(1) as i64);
-                sample.SetSampleTime(self.frame_idx as i64 * dur_100ns)?;
-                sample.SetSampleDuration(dur_100ns)?;
-                self.frame_idx += 1;
+        unsafe fn submit_sample(
+            &mut self,
+            sample: IMFSample,
+            force_keyframe: bool,
+        ) -> Result<Vec<EncodedVideoPacket>> {
+            // Request IDR cleanly via ICodecAPI (NEVER use MFT_MESSAGE_COMMAND_FLUSH on async HW MFTs,
+            // which invalidates METransformNeedInput tokens and causes MF_E_NOTACCEPTING!).
+            if force_keyframe && self.frame_idx > 0 {
+                if let Some(ref api) = self.codec_api {
+                    let v_idr = VARIANT::from(1u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_idr);
+                }
+            }
 
-                let mut out_packets = Vec::with_capacity(2);
+            let dur_100ns = 10_000_000i64 / (self.fps.max(1) as i64);
+            sample.SetSampleTime(self.frame_idx as i64 * dur_100ns)?;
+            sample.SetSampleDuration(dur_100ns)?;
+            self.frame_idx += 1;
+
+            let mut out_packets = Vec::with_capacity(2);
                 if let Some(ev_gen) = self.event_gen.clone() {
                     // 1. Wait until we hold at least one METransformNeedInput token
                     while self.input_tokens == 0 {
@@ -889,8 +1084,7 @@ mod win_mf {
                         }
                     }
                 }
-                Ok(out_packets)
-            }
+            Ok(out_packets)
         }
 
         unsafe fn drain_output(&mut self) -> Result<Option<EncodedVideoPacket>> {
@@ -970,6 +1164,7 @@ mod win_mf {
         display_width: u32,
         display_height: u32,
         stride: u32,
+        is_bt709: bool,
         frame_idx: u64,
     }
 
@@ -1010,6 +1205,7 @@ mod win_mf {
                 display_width: 1280,
                 display_height: 720,
                 stride: 1280,
+                is_bt709: true,
                 frame_idx: 0,
             })
         }
@@ -1131,7 +1327,7 @@ mod win_mf {
             let stride = (self.stride as usize).max(self.coded_width as usize);
             let uv_offset = stride * coded_h;
             let rgba = if nv12_slice.len() >= uv_offset + stride * (disp_h / 2) {
-                nv12_to_rgba_inner(nv12_slice, disp_w, disp_h, stride, uv_offset)
+                nv12_to_rgba_inner(nv12_slice, disp_w, disp_h, stride, uv_offset, self.is_bt709)
             } else {
                 nv12_to_rgba(nv12_slice, disp_w, disp_h, stride)
             };
@@ -1174,6 +1370,9 @@ mod win_mf {
                     self.display_width = (area.Area.cx as u32).min(self.coded_width);
                     self.display_height = (area.Area.cy as u32).min(self.coded_height);
                 }
+            }
+            if let Ok(matrix) = mt.GetUINT32(&MF_MT_YUV_MATRIX) {
+                self.is_bt709 = matrix == MFVideoTransferMatrix_BT709.0 as u32;
             }
         }
     }

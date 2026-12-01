@@ -10,7 +10,7 @@ pub mod transport;
 pub use node::{NodeConfig, P2pNode, P2pSession, TlsSessionInfo};
 pub use path_manager::{PathEvent, PathRoute, PathSnapshot, PathState};
 pub use remote_session::{
-    FileTransferSummary, IncomingFileTransfer, MouseMoveEvent, NetProbeResult,
+    CursorStateEvent, FileTransferSummary, IncomingFileTransfer, MouseMoveEvent, NetProbeResult,
     ReassembledVideoFrame, ReceivedAudioFrame, ReceivedFileBytes, RemoteChannels, RemoteSession,
     VideoFrameAssembler, VideoRxStatsSnapshot,
 };

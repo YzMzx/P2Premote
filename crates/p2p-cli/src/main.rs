@@ -3,8 +3,8 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use p2p_core::{NodeConfig, P2pNode, PathEvent, RemoteSession};
 use p2p_media::{
-    AudioCapturer, AutoVideoEncoder, HighResTimerGuard, ScreenCapturer, SystemClipboard,
-    SystemInputInjector, VideoEncoderPreference,
+    AudioCapturer, AutoVideoEncoder, CapturedStepFrame, GpuNv12Frame, HighResTimerGuard,
+    ScreenCapturer, SystemClipboard, SystemInputInjector, VideoEncoderPreference,
 };
 use p2p_proto::app::{
     AudioCodec, AuthControlMsg, ClipboardMime, ClipboardSyncMsg, MouseButton, MouseMoveMode,
@@ -210,18 +210,25 @@ async fn main() -> Result<()> {
                         let vid_stop = stop_rx.clone();
                         let vid_kf = std::sync::Arc::clone(&keyframe_req);
                         let vid_prof = std::sync::Arc::clone(&profile);
+                        let cur_remote = std::sync::Arc::clone(&remote);
                         std::thread::spawn(move || {
                             let _timer = HighResTimerGuard::new();
                             let Ok(mut cap) = ScreenCapturer::new(0) else {
                                 eprintln!("  [REAL HOST] ScreenCapturer init failed");
                                 return;
                             };
+                            let dxgi_ctx = cap.dxgi_device_context();
                             println!("  [REAL HOST] Capture backend: {}", cap.backend_name());
                             let (mut mw, mut mh, mut fps, mut kbps, mut pref) = *vid_prof.lock();
                             let mut enc = AutoVideoEncoder::new(pref, kbps, fps);
+                            if let Some(ref ctx) = dxgi_ctx {
+                                enc.attach_dxgi_manager(ctx.clone());
+                            }
                             let mut fid = 1u32;
+                            let mut cur_seq = 1u32;
                             let mut bgra = Vec::new();
                             let mut last_dims: Option<(u32, u32)> = None;
+                            let mut last_gpu: Option<GpuNv12Frame> = None;
                             let mut last_sent = Instant::now() - Duration::from_secs(10);
                             let start = Instant::now();
                             while !*vid_stop.borrow() {
@@ -232,6 +239,9 @@ async fn main() -> Result<()> {
                                     (mw, mh, fps, kbps, pref) = cur;
                                     if changed {
                                         enc = AutoVideoEncoder::new(pref, kbps, fps);
+                                        if let Some(ref ctx) = dxgi_ctx {
+                                            enc.attach_dxgi_manager(ctx.clone());
+                                        }
                                     } else {
                                         enc.set_profile(kbps, fps);
                                     }
@@ -244,50 +254,70 @@ async fn main() -> Result<()> {
                                     std::thread::sleep(Duration::from_millis(4));
                                     continue;
                                 }
-                                let dims = match cap.capture_frame_bgra_scaled(mw, mh, &mut bgra) {
-                                    Ok(Some(d)) => {
-                                        last_dims = Some(d);
-                                        Some(d)
-                                    }
-                                    Ok(None)
-                                        if (force_kf || last_sent.elapsed() >= Duration::from_secs(2))
-                                            && last_dims.is_some()
-                                            && !bgra.is_empty() =>
-                                    {
-                                        last_dims
-                                    }
-                                    _ => None,
+                                let prefer_gpu = enc.wants_gpu_nv12();
+                                let Ok(step) = cap.capture_step(mw, mh, prefer_gpu, &mut bgra) else {
+                                    continue;
                                 };
-                                if let Some((w, h)) = dims {
-                                    if let Ok(pkts) = enc.encode_bgra_packets(w, h, &bgra) {
-                                        let mut closed = false;
-                                        for pkt in pkts {
-                                            match vtx.try_send((
-                                                fid,
-                                                start.elapsed().as_micros() as u64,
-                                                pkt.codec,
-                                                pkt.is_keyframe,
-                                                pkt.data,
-                                            )) {
-                                                Ok(()) => {
-                                                    fid = fid.wrapping_add(1);
-                                                    last_sent = Instant::now();
+                                if let Some(cur_u) = step.cursor {
+                                    let _ = cur_remote.send_cursor_state(
+                                        cur_seq,
+                                        cur_u.visible,
+                                        cur_u.x_norm,
+                                        cur_u.y_norm,
+                                        cur_u.shape_id,
+                                    );
+                                    cur_seq = cur_seq.wrapping_add(1);
+                                }
+                                let enc_res = match step.frame {
+                                    Some(CapturedStepFrame::GpuNv12(nv12)) => {
+                                        let r = enc.encode_gpu_nv12_packets(&nv12);
+                                        last_gpu = Some(nv12);
+                                        Some(r)
+                                    }
+                                    Some(CapturedStepFrame::CpuBgra { width, height }) => {
+                                        last_dims = Some((width, height));
+                                        last_gpu = None;
+                                        Some(enc.encode_bgra_packets(width, height, &bgra))
+                                    }
+                                    None if force_kf || last_sent.elapsed() >= Duration::from_secs(2) => {
+                                        if prefer_gpu {
+                                            last_gpu.as_ref().map(|g| enc.encode_gpu_nv12_packets(g))
+                                        } else {
+                                            last_dims
+                                                .filter(|_| !bgra.is_empty())
+                                                .map(|(w, h)| enc.encode_bgra_packets(w, h, &bgra))
+                                        }
+                                    }
+                                    None => None,
+                                };
+                                if let Some(Ok(pkts)) = enc_res {
+                                    let mut closed = false;
+                                    for pkt in pkts {
+                                        match vtx.try_send((
+                                            fid,
+                                            start.elapsed().as_micros() as u64,
+                                            pkt.codec,
+                                            pkt.is_keyframe,
+                                            pkt.data,
+                                        )) {
+                                            Ok(()) => {
+                                                fid = fid.wrapping_add(1);
+                                                last_sent = Instant::now();
+                                            }
+                                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                                if pkt.codec == VideoCodec::H264 {
+                                                    enc.request_keyframe();
                                                 }
-                                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                                    if pkt.codec == VideoCodec::H264 {
-                                                        enc.request_keyframe();
-                                                    }
-                                                    break;
-                                                }
-                                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                                    closed = true;
-                                                    break;
-                                                }
+                                                break;
+                                            }
+                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                                closed = true;
+                                                break;
                                             }
                                         }
-                                        if closed {
-                                            break;
-                                        }
+                                    }
+                                    if closed {
+                                        break;
                                     }
                                 }
                                 let dur = Duration::from_micros(1_000_000 / (fps.max(1) as u64));

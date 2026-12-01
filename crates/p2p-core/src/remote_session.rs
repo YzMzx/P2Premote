@@ -85,6 +85,16 @@ pub struct MouseMoveEvent {
     pub y: i32,
 }
 
+/// Ultra-low-latency remote hardware cursor position update received over QUIC Datagram (Host -> Client).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorStateEvent {
+    pub seq: u32,
+    pub visible: bool,
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub shape_id: u32,
+}
+
 /// End-to-end QUIC Datagram network probe measurement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetProbeResult {
@@ -506,8 +516,10 @@ pub struct RemoteChannels {
     pub video_rx: mpsc::Receiver<ReassembledVideoFrame>,
     /// QUIC Datagram: real-time audio packets.
     pub audio_rx: mpsc::Receiver<ReceivedAudioFrame>,
-    /// QUIC Datagram: latest ordered low-latency mouse pointer moves.
+    /// QUIC Datagram: latest ordered low-latency mouse pointer moves (Client -> Host).
     pub mouse_move_rx: mpsc::Receiver<MouseMoveEvent>,
+    /// QUIC Datagram: latest ordered hardware cursor position updates (Host -> Client).
+    pub cursor_rx: mpsc::Receiver<CursorStateEvent>,
     /// QUIC Stream (AuthControl): post-auth remote-control instructions.
     pub control_rx: mpsc::Receiver<AuthControlMsg>,
     /// QUIC Stream (InputReliable): reliable keyboard, mouse button, and wheel events.
@@ -696,6 +708,7 @@ impl RemoteSession {
         let (video_tx, video_rx) = mpsc::channel(32);
         let (audio_tx, audio_rx) = mpsc::channel(64);
         let (mouse_tx, mouse_move_rx) = mpsc::channel(128);
+        let (cursor_tx, cursor_rx) = mpsc::channel(128);
         let (control_tx_ch, control_rx) = mpsc::channel(64);
         let (input_tx_ch, input_rx) = mpsc::channel(256);
         let (clipboard_tx_ch, clipboard_rx) = mpsc::channel(32);
@@ -746,6 +759,7 @@ impl RemoteSession {
             tokio::spawn(async move {
                 let mut assembler = VideoFrameAssembler::default();
                 let mut last_mouse_seq: Option<u32> = None;
+                let mut last_cursor_seq: Option<u32> = None;
                 let mut last_pli_sent: Option<Instant> = None;
 
                 loop {
@@ -883,6 +897,31 @@ impl RemoteSession {
                                             padding_len: 0,
                                         };
                                         let _ = sess.send_datagram(ack.encode());
+                                    }
+                                }
+                                AppDatagram::CursorState {
+                                    seq,
+                                    visible,
+                                    x_norm,
+                                    y_norm,
+                                    shape_id,
+                                } => {
+                                    if !perms.contains(PermissionBits::VIEW_SCREEN) {
+                                        continue;
+                                    }
+                                    let accept = match last_cursor_seq {
+                                        None => true,
+                                        Some(prev) => seq.wrapping_sub(prev) < 0x8000_0000 && seq != prev,
+                                    };
+                                    if accept {
+                                        last_cursor_seq = Some(seq);
+                                        let _ = cursor_tx.try_send(CursorStateEvent {
+                                            seq,
+                                            visible,
+                                            x_norm,
+                                            y_norm,
+                                            shape_id,
+                                        });
                                     }
                                 }
                             }
@@ -1045,6 +1084,7 @@ impl RemoteSession {
             video_rx,
             audio_rx,
             mouse_move_rx,
+            cursor_rx,
             control_rx,
             input_rx,
             clipboard_rx,
@@ -1181,6 +1221,25 @@ impl RemoteSession {
             channels,
             sample_rate_khz,
             payload: payload.into(),
+        };
+        self.inner.send_datagram(dg.encode())
+    }
+
+    /// 3b. 硬件指针状态：通过 14 字节 QUIC Datagram 发送 Host 硬件光标位置与可见性（静止画面下仍可 144Hz 丝滑更新）。
+    pub fn send_cursor_state(
+        &self,
+        seq: u32,
+        visible: bool,
+        x_norm: u16,
+        y_norm: u16,
+        shape_id: u32,
+    ) -> Result<()> {
+        let dg = AppDatagram::CursorState {
+            seq,
+            visible,
+            x_norm,
+            y_norm,
+            shape_id,
         };
         self.inner.send_datagram(dg.encode())
     }

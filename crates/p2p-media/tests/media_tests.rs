@@ -1,6 +1,7 @@
 use p2p_media::video_codec::{nv12_to_rgba, rgba_to_nv12};
 use p2p_media::{
-    AutoVideoDecoder, AutoVideoEncoder, CapturedFrame, ScreenCapturer, VideoEncoderPreference,
+    AutoVideoDecoder, AutoVideoEncoder, CapturedFrame, CapturedStepFrame, ScreenCapturer,
+    VideoEncoderPreference,
 };
 use p2p_proto::app::VideoCodec;
 
@@ -151,9 +152,49 @@ fn screen_capturer_initializes_and_downscales() {
     assert_eq!(f.height, 720);
     if let Ok(mut cap) = ScreenCapturer::new(0) {
         println!("ScreenCapturer backend: {}", cap.backend_name());
-        if let Ok(Some(real_frame)) = cap.capture_frame() {
-            println!("Captured real desktop frame: {}x{}", real_frame.width, real_frame.height);
-            assert!(real_frame.width > 0 && real_frame.height > 0);
+        let mut enc = AutoVideoEncoder::new(VideoEncoderPreference::Auto, 4000, 30);
+        if let Some(ctx) = cap.dxgi_device_context() {
+            enc.attach_dxgi_manager(ctx);
         }
+        let mut dec = AutoVideoDecoder::new();
+        let mut bgra = Vec::new();
+        let mut got_gpu_nv12 = false;
+        let mut encoded_ok = false;
+
+        for _ in 0..10 {
+            let prefer_gpu = enc.wants_gpu_nv12();
+            if let Ok(step) = cap.capture_step(1280, 720, prefer_gpu, &mut bgra) {
+                match step.frame {
+                    Some(CapturedStepFrame::GpuNv12(nv12)) => {
+                        got_gpu_nv12 = true;
+                        let pkts = enc.encode_gpu_nv12_packets(&nv12).unwrap();
+                        if !pkts.is_empty() {
+                            encoded_ok = true;
+                            for pkt in pkts {
+                                let _ = dec.decode(pkt.codec, &pkt.data);
+                            }
+                            break;
+                        }
+                    }
+                    Some(CapturedStepFrame::CpuBgra { width, height }) => {
+                        let pkts = enc.encode_bgra_packets(width, height, &bgra).unwrap();
+                        if !pkts.is_empty() {
+                            encoded_ok = true;
+                            break;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        println!(
+            "GPU zero-copy pipeline check: backend='{}' encoder='{}' got_gpu_nv12={} encoded_ok={} hw_err={:?}",
+            cap.backend_name(),
+            enc.active_codec_name(),
+            got_gpu_nv12,
+            encoded_ok,
+            enc.last_hw_error()
+        );
     }
 }

@@ -67,6 +67,7 @@ struct GpuState {
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     last_frame_gen: u64,
+    last_cursor_shape_gen: u64,
     last_viewport: VideoViewportRect,
 }
 
@@ -500,6 +501,36 @@ impl DesktopApp {
             }
         }
 
+        // Upload remote hardware pointer shape & position to GPU overlay (independent of static video frames)
+        if connected && self.params.mode == AppMode::Client {
+            let cur_gen = self.shared.cursor_shape_generation.load(Ordering::Acquire);
+            if cur_gen != gpu.last_cursor_shape_gen {
+                if let Some(sh) = self.shared.cursor_shape.lock().clone() {
+                    gpu.video_renderer.upload_cursor_shape(
+                        &gpu.device,
+                        &gpu.queue,
+                        sh.width,
+                        sh.height,
+                        sh.hotspot_x,
+                        sh.hotspot_y,
+                        &sh.rgba,
+                    );
+                    gpu.last_cursor_shape_gen = cur_gen;
+                }
+            }
+            let (cur_vis, cur_x, cur_y) = *self.shared.cursor_pos.lock();
+            gpu.video_renderer.update_cursor_position(
+                &gpu.queue,
+                win_size.width,
+                win_size.height,
+                gpu.last_viewport,
+                cur_vis,
+                cur_x,
+                cur_y,
+                scale_factor,
+            );
+        }
+
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -669,6 +700,7 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
             egui_state,
             egui_renderer,
             last_frame_gen: 0,
+            last_cursor_shape_gen: 0,
             last_viewport: VideoViewportRect {
                 x: 0.0,
                 y: 0.0,

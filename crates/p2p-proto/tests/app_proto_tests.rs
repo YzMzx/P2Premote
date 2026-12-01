@@ -55,6 +55,26 @@ fn app_datagram_all_4_channels_roundtrip() {
     let enc = probe.encode();
     assert_eq!(enc.len(), 24 + 128);
     assert_eq!(AppDatagram::decode(enc).unwrap(), probe);
+
+    let cursor = AppDatagram::CursorState {
+        seq: 88,
+        visible: true,
+        x_norm: 12345,
+        y_norm: 54321,
+        shape_id: 7,
+    };
+    let enc_cur = cursor.encode();
+    assert_eq!(enc_cur.len(), 14);
+    assert_eq!(AppDatagram::decode(enc_cur).unwrap(), cursor);
+
+    let raw_rgba = [0u8, 0, 0, 0]
+        .repeat(100)
+        .into_iter()
+        .chain([255u8, 255, 255, 255].repeat(20))
+        .collect::<Vec<u8>>();
+    let rle = p2p_proto::app::encode_rgba_rle(&raw_rgba);
+    assert!(rle.len() < raw_rgba.len() / 10);
+    assert_eq!(p2p_proto::app::decode_rgba_rle(&rle, 120).unwrap(), raw_rgba);
 }
 
 #[test]

@@ -2,11 +2,13 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use p2p_core::{NodeConfig, P2pNode, ReassembledVideoFrame, RemoteSession};
 use p2p_media::{
-    AudioCapturer, AudioPlayer, AutoVideoDecoder, AutoVideoEncoder, DecodedVideoFrame,
-    HighResTimerGuard, ScreenCapturer, SystemClipboard, SystemInputInjector, VideoEncoderPreference,
+    AudioCapturer, AudioPlayer, AutoVideoDecoder, AutoVideoEncoder, CapturedStepFrame,
+    CursorShapeData, DecodedVideoFrame, GpuNv12Frame, HighResTimerGuard, ScreenCapturer,
+    SystemClipboard, SystemInputInjector, VideoEncoderPreference,
 };
 use p2p_proto::app::{
-    AuthControlMsg, MouseMoveMode, PermissionBits, ReliableInputEvent, VideoCodec,
+    decode_rgba_rle, encode_rgba_rle, AuthControlMsg, MouseMoveMode, PermissionBits,
+    ReliableInputEvent, VideoCodec,
 };
 use p2p_proto::crypto::CertFingerprint;
 use parking_lot::{Condvar, Mutex};
@@ -85,6 +87,16 @@ pub enum UiToWorkerCmd {
     Disconnect,
 }
 
+/// Decoded remote hardware cursor bitmap waiting for GPU upload on the Client.
+#[derive(Debug, Clone)]
+pub struct SharedCursorShape {
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
 /// Shared live state read by the wgpu/egui render loop without blocking.
 pub struct SharedSessionState {
     pub running: AtomicBool,
@@ -100,6 +112,9 @@ pub struct SharedSessionState {
     pub dropped_frames: AtomicU64,
     pub latest_frame: Mutex<Option<DecodedVideoFrame>>,
     pub frame_generation: AtomicU64,
+    pub cursor_pos: Mutex<(bool, u16, u16)>,
+    pub cursor_shape: Mutex<Option<SharedCursorShape>>,
+    pub cursor_shape_generation: AtomicU64,
     pub logs: Mutex<VecDeque<String>>,
 }
 
@@ -119,6 +134,9 @@ impl Default for SharedSessionState {
             dropped_frames: AtomicU64::new(0),
             latest_frame: Mutex::new(None),
             frame_generation: AtomicU64::new(0),
+            cursor_pos: Mutex::new((false, 0, 0)),
+            cursor_shape: Mutex::new(None),
+            cursor_shape_generation: AtomicU64::new(0),
             logs: Mutex::new(VecDeque::with_capacity(64)),
         }
     }
@@ -498,6 +516,56 @@ async fn run_client(
         }
     });
 
+    // 1b. Ultra-low-latency remote hardware cursor position (Datagram) & bitmap shape (AuthControl)
+    {
+        let shared_cur = Arc::clone(&shared);
+        let wake_cur = Arc::clone(&wake_ui);
+        tokio::spawn(async move {
+            while let Some(ev) = channels.cursor_rx.recv().await {
+                *shared_cur.cursor_pos.lock() = (ev.visible, ev.x_norm, ev.y_norm);
+                wake_cur();
+            }
+        });
+    }
+    {
+        let shared_ctrl = Arc::clone(&shared);
+        let wake_ctrl = Arc::clone(&wake_ui);
+        tokio::spawn(async move {
+            while let Some(msg) = channels.control_rx.recv().await {
+                if let AuthControlMsg::CursorShape {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    rgba_rle_hex,
+                    ..
+                } = msg
+                {
+                    let max_px = (width as usize).saturating_mul(height as usize);
+                    if max_px > 0 && max_px <= 64 * 64 {
+                        if let Ok(rle) = hex::decode(&rgba_rle_hex) {
+                            if let Ok(rgba) = decode_rgba_rle(&rle, max_px) {
+                                if rgba.len() == max_px * 4 {
+                                    *shared_ctrl.cursor_shape.lock() = Some(SharedCursorShape {
+                                        width: width as u32,
+                                        height: height as u32,
+                                        hotspot_x,
+                                        hotspot_y,
+                                        rgba,
+                                    });
+                                    shared_ctrl
+                                        .cursor_shape_generation
+                                        .fetch_add(1, Ordering::Release);
+                                    wake_ctrl();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // 2. Real-time WASAPI audio playback task
     let shared_audio = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -779,7 +847,35 @@ async fn run_host(
             }
         });
 
-        // 1. Real DXGI/GDI screen capture (fused BGRA+downscale, static-screen skip) + HW H.264 / JPEG thread
+        // Async sender for reliable CursorShape bitmap updates (only fires when pointer icon changes)
+        let (cur_shape_tx, mut cur_shape_rx) = mpsc::channel::<CursorShapeData>(8);
+        let cur_ctrl_remote = Arc::clone(&remote);
+        let mut cur_ctrl_stop = sess_stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cur_ctrl_stop.changed() => {
+                        if *cur_ctrl_stop.borrow() { break; }
+                    }
+                    shape = cur_shape_rx.recv() => {
+                        let Some(sh) = shape else { break; };
+                        let rle = encode_rgba_rle(&sh.rgba);
+                        let _ = cur_ctrl_remote
+                            .send_control(&AuthControlMsg::CursorShape {
+                                shape_id: sh.shape_id,
+                                width: sh.width,
+                                height: sh.height,
+                                hotspot_x: sh.hotspot_x,
+                                hotspot_y: sh.hotspot_y,
+                                rgba_rle_hex: hex::encode(rle),
+                            })
+                            .await;
+                    }
+                }
+            }
+        });
+
+        // 1. DXGI -> ID3D11VideoProcessor(BT.709 NV12) -> IMFDXGIDeviceManager GPU Zero-Copy + Hardware Pointer thread
         let vid_remote = Arc::clone(&remote);
         let vid_shared = Arc::clone(&shared);
         let vid_wake = Arc::clone(&wake_ui);
@@ -796,11 +892,16 @@ async fn run_host(
                     return;
                 }
             };
+            let dxgi_ctx = capturer.dxgi_device_context();
             vid_shared.push_log(format!("[Capture] backend: {}", capturer.backend_name()));
             let (mut max_w, mut max_h, mut fps, mut target_kbps, mut cur_pref) = *vid_prof.lock();
             let mut cur_abr_kbps = target_kbps;
             let mut encoder = AutoVideoEncoder::new(cur_pref, cur_abr_kbps, fps);
+            if let Some(ref ctx) = dxgi_ctx {
+                encoder.attach_dxgi_manager(ctx.clone());
+            }
             let mut frame_id = 1u32;
+            let mut cursor_seq = 1u32;
             let mut sent_frames = 0u32;
             let mut skipped_static = 0u32;
             let mut sent_bytes = 0usize;
@@ -809,7 +910,8 @@ async fn run_host(
             let mut last_lost_pkts = vid_remote.quic_stats().path.lost_packets;
             let mut last_logged_codec = String::new();
             let mut bgra_buf: Vec<u8> = Vec::with_capacity((max_w * max_h * 4) as usize);
-            let mut last_dims: Option<(u32, u32)> = None;
+            let mut last_cpu_dims: Option<(u32, u32)> = None;
+            let mut last_gpu_nv12: Option<GpuNv12Frame> = None;
             let start_ts = Instant::now();
 
             while !*vid_stop.borrow() {
@@ -821,6 +923,9 @@ async fn run_host(
                     cur_abr_kbps = target_kbps;
                     if pref_changed {
                         encoder = AutoVideoEncoder::new(cur_pref, cur_abr_kbps, fps);
+                        if let Some(ref ctx) = dxgi_ctx {
+                            encoder.attach_dxgi_manager(ctx.clone());
+                        }
                     } else {
                         encoder.set_profile(cur_abr_kbps, fps);
                     }
@@ -830,43 +935,81 @@ async fn run_host(
                     encoder.request_keyframe();
                 }
 
-                // Backpressure: if the async video stream queue is completely full, skip capturing a new
-                // frame instead of burning CPU encoding frames that would only sit in bufferbloat.
+                // Backpressure: if async video stream queue is completely full, still wait briefly
+                // without wasting GPU/CPU encoding frames into bufferbloat.
                 if vtx.capacity() == 0 {
                     std::thread::sleep(Duration::from_millis(4));
                     continue;
                 }
 
-                let captured_dims = match capturer.capture_frame_bgra_scaled(max_w, max_h, &mut bgra_buf)
-                {
-                    Ok(Some(dims)) => {
-                        last_dims = Some(dims);
-                        Some(dims)
+                let prefer_gpu = encoder.wants_gpu_nv12();
+                let step = match capturer.capture_step(max_w, max_h, prefer_gpu, &mut bgra_buf) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(%err, "host screen capture error");
+                        continue;
                     }
-                    Ok(None) => {
-                        // Desktop pixels unchanged! Skip re-encoding unless a keyframe was requested
-                        // or >2s passed since the last refresh frame.
-                        if (force_kf || last_sent_ts.elapsed() >= Duration::from_secs(2))
-                            && last_dims.is_some()
-                            && !bgra_buf.is_empty()
-                        {
-                            last_dims
+                };
+
+                // Always transmit hardware cursor position (14-byte Datagram) & shape changes independently!
+                if let Some(cur) = step.cursor {
+                    if let Some(shape) = cur.shape {
+                        let _ = cur_shape_tx.try_send(shape);
+                    }
+                    let _ = vid_remote.send_cursor_state(
+                        cursor_seq,
+                        cur.visible,
+                        cur.x_norm,
+                        cur.y_norm,
+                        cur.shape_id,
+                    );
+                    cursor_seq = cursor_seq.wrapping_add(1);
+                }
+
+                // Encode either GPU-resident BT.709 NV12 (zero PCIe readback) or GPU-scaled BGRA fallback.
+                let encoded_res = match step.frame {
+                    Some(CapturedStepFrame::GpuNv12(nv12)) => {
+                        let dims = (nv12.width, nv12.height);
+                        let res = encoder.encode_gpu_nv12_packets(&nv12);
+                        last_gpu_nv12 = Some(nv12);
+                        Some((dims, res))
+                    }
+                    Some(CapturedStepFrame::CpuBgra { width, height }) => {
+                        last_cpu_dims = Some((width, height));
+                        last_gpu_nv12 = None;
+                        Some(((width, height), encoder.encode_bgra_packets(width, height, &bgra_buf)))
+                    }
+                    None => {
+                        // Static desktop pixels: skip encoding unless keyframe requested or >2s refresh elapsed.
+                        let need_refresh = force_kf || last_sent_ts.elapsed() >= Duration::from_secs(2);
+                        if need_refresh {
+                            if prefer_gpu {
+                                if let Some(ref nv12) = last_gpu_nv12 {
+                                    Some(((nv12.width, nv12.height), encoder.encode_gpu_nv12_packets(nv12)))
+                                } else {
+                                    None
+                                }
+                            } else if let Some((w, h)) = last_cpu_dims {
+                                if !bgra_buf.is_empty() {
+                                    Some(((w, h), encoder.encode_bgra_packets(w, h, &bgra_buf)))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         } else {
                             skipped_static += 1;
                             None
                         }
                     }
-                    Err(err) => {
-                        warn!(%err, "host screen capture error");
-                        None
-                    }
                 };
 
-                if let Some((w, h)) = captured_dims {
-                    match encoder.encode_bgra_packets(w, h, &bgra_buf) {
+                if let Some(((w, h), res)) = encoded_res {
+                    match res {
                         Ok(pkts) => {
                             let active_name = encoder.active_codec_name();
-                            if active_name != last_logged_codec {
+                            if !pkts.is_empty() && active_name != last_logged_codec {
                                 last_logged_codec = active_name.to_string();
                                 if let Some(hw_err) = encoder.last_hw_error() {
                                     vid_shared.push_log(format!(
@@ -897,7 +1040,6 @@ async fn run_host(
                                     }
                                     Err(mpsc::error::TrySendError::Full(_)) => {
                                         if pkt.codec == VideoCodec::H264 {
-                                            // Keep H.264 reference chain intact by asking for a fresh IDR next tick.
                                             encoder.request_keyframe();
                                         }
                                         break;
@@ -911,8 +1053,10 @@ async fn run_host(
                             if closed {
                                 break;
                             }
-                            *vid_shared.codec_summary.lock() =
-                                format!("{} ({}x{})", active_name, w, h);
+                            if !last_logged_codec.is_empty() {
+                                *vid_shared.codec_summary.lock() =
+                                    format!("{} ({}x{})", active_name, w, h);
+                            }
                         }
                         Err(err) => {
                             warn!(%err, "host video encode error");
