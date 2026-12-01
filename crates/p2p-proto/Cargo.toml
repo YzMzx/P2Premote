@@ -1,0 +1,18 @@
+[package]
+name = "p2p-proto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+rand.workspace = true
+hex.workspace = true
+parking_lot.workspace = true

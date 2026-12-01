@@ -1,0 +1,229 @@
+use crate::transport::{BoxFuture, UdpTransport};
+use parking_lot::RwLock;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+/// RFC-faithful NAT & firewall behaviors backed by real OS UDP sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatProfile {
+    /// No NAT filtering — any external host can reach the mapped UDP port directly.
+    PublicDirect,
+    /// Full Cone NAT — once any outbound packet is sent, any external host may send back.
+    FullCone,
+    /// Port-Restricted Cone NAT — fixed WAN port, but only (ip, port) pairs we have sent to may reply.
+    PortRestrictedCone,
+    /// Symmetric NAT — allocates a brand-new WAN port for every distinct destination (ip, port)
+    /// AND enforces port-restricted filtering.
+    Symmetric,
+    /// Enterprise firewall blocking 100% of UDP traffic (forces P5 TCP/TLS Relay).
+    UdpBlocked,
+}
+
+/// Live fault-injection controls to test mid-session promotion (P4 -> P3) and failover (P3 -> P4/P5).
+#[derive(Debug, Default)]
+pub struct NatFaultControls {
+    /// Drops all direct peer UDP packets (any destination not in `server_addrs`) when true.
+    pub block_direct_peers: AtomicBool,
+    /// Drops ALL UDP packets (both direct and UDP relay) when true.
+    pub block_all_udp: AtomicBool,
+    /// Optional artificial one-way latency (ms) injected on direct peer UDP packets.
+    pub direct_delay_ms: AtomicU64,
+}
+
+/// In-process stateful NAT / firewall box implementing `UdpTransport`.
+pub struct SimNatTransport {
+    profile: NatProfile,
+    /// Synthetic internal LAN address of the peer behind this NAT.
+    lan_addr: SocketAddr,
+    /// Primary WAN UDP socket (used by PublicDirect, FullCone, PortRestrictedCone).
+    primary_wan: Arc<UdpSocket>,
+    primary_wan_addr: SocketAddr,
+    /// For PortRestrictedCone: set of external SocketAddrs this peer has sent a packet to.
+    allowed_peers: Arc<RwLock<HashSet<SocketAddr>>>,
+    /// For FullCone: becomes true after the first outbound packet.
+    any_outbound_sent: Arc<AtomicBool>,
+    /// For Symmetric NAT: per-destination dedicated WAN socket.
+    sym_sockets: Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>>,
+    /// Server UDP addresses (probe + UDP relay) exempted from `block_direct_peers`.
+    server_addrs: Arc<HashSet<SocketAddr>>,
+    controls: Arc<NatFaultControls>,
+    rx_chan: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    tx_chan: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+}
+
+impl SimNatTransport {
+    pub async fn new(
+        profile: NatProfile,
+        lan_addr: SocketAddr,
+        server_addrs: Vec<SocketAddr>,
+        controls: Arc<NatFaultControls>,
+    ) -> io::Result<Arc<Self>> {
+        let primary_wan = Arc::new(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?);
+        let primary_wan_addr = primary_wan.local_addr()?;
+        let allowed_peers = Arc::new(RwLock::new(HashSet::new()));
+        let any_outbound_sent = Arc::new(AtomicBool::new(false));
+        let server_set: Arc<HashSet<SocketAddr>> = Arc::new(server_addrs.into_iter().collect());
+        let (tx_chan, rx_chan) = mpsc::channel::<(Vec<u8>, SocketAddr)>(2048);
+
+        // Spawn ingress reader on primary WAN socket (for PublicDirect, FullCone, PortRestrictedCone).
+        if !matches!(profile, NatProfile::Symmetric | NatProfile::UdpBlocked) {
+            let sock = Arc::clone(&primary_wan);
+            let allowed = Arc::clone(&allowed_peers);
+            let any_sent = Arc::clone(&any_outbound_sent);
+            let servers = Arc::clone(&server_set);
+            let ctrl = Arc::clone(&controls);
+            let tx = tx_chan.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    if ctrl.block_all_udp.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if !servers.contains(&src) && ctrl.block_direct_peers.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let permitted = match profile {
+                        NatProfile::PublicDirect => true,
+                        NatProfile::FullCone => any_sent.load(Ordering::Relaxed),
+                        NatProfile::PortRestrictedCone => allowed.read().contains(&src),
+                        NatProfile::Symmetric | NatProfile::UdpBlocked => false,
+                    };
+                    if permitted {
+                        let _ = tx.try_send((buf[..n].to_vec(), src));
+                    }
+                }
+            });
+        }
+
+        Ok(Arc::new(Self {
+            profile,
+            lan_addr,
+            primary_wan,
+            primary_wan_addr,
+            allowed_peers,
+            any_outbound_sent,
+            sym_sockets: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            server_addrs: server_set,
+            controls,
+            rx_chan: tokio::sync::Mutex::new(rx_chan),
+            tx_chan,
+        }))
+    }
+
+    pub fn wan_addr(&self) -> SocketAddr {
+        self.primary_wan_addr
+    }
+
+    pub fn controls(&self) -> &Arc<NatFaultControls> {
+        &self.controls
+    }
+
+    async fn get_or_create_sym_socket(&self, dst: SocketAddr) -> io::Result<Arc<UdpSocket>> {
+        let mut map = self.sym_sockets.lock().await;
+        if let Some(sock) = map.get(&dst) {
+            return Ok(Arc::clone(sock));
+        }
+        let sock = Arc::new(
+            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?,
+        );
+        let sock_reader = Arc::clone(&sock);
+        let tx = self.tx_chan.clone();
+        let ctrl = Arc::clone(&self.controls);
+        let is_server = self.server_addrs.contains(&dst);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, src)) = sock_reader.recv_from(&mut buf).await else {
+                    break;
+                };
+                if ctrl.block_all_udp.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if !is_server && ctrl.block_direct_peers.load(Ordering::Relaxed) {
+                    continue;
+                }
+                // Symmetric NAT: strictly only accepts replies from the exact destination this port mapped to!
+                if src == dst {
+                    let _ = tx.try_send((buf[..n].to_vec(), src));
+                }
+            }
+        });
+        map.insert(dst, Arc::clone(&sock));
+        Ok(sock)
+    }
+}
+
+impl UdpTransport for SimNatTransport {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.lan_addr)
+    }
+
+    fn send_to<'a>(&'a self, buf: &'a [u8], target: SocketAddr) -> BoxFuture<'a, io::Result<usize>> {
+        let data = buf.to_vec();
+        Box::pin(async move {
+            if self.profile == NatProfile::UdpBlocked
+                || self.controls.block_all_udp.load(Ordering::Relaxed)
+            {
+                return Ok(data.len()); // Silent firewall drop
+            }
+
+            let is_server = self.server_addrs.contains(&target);
+            if !is_server && self.controls.block_direct_peers.load(Ordering::Relaxed) {
+                return Ok(data.len()); // Simulated direct path blocked
+            }
+
+            if !is_server {
+                let delay = self.controls.direct_delay_ms.load(Ordering::Relaxed);
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+            }
+
+            match self.profile {
+                NatProfile::PublicDirect
+                | NatProfile::FullCone
+                | NatProfile::PortRestrictedCone => {
+                    self.any_outbound_sent.store(true, Ordering::Relaxed);
+                    self.allowed_peers.write().insert(target);
+                    self.primary_wan.send_to(&data, target).await
+                }
+                NatProfile::Symmetric => {
+                    let sock = self.get_or_create_sym_socket(target).await?;
+                    sock.send_to(&data, target).await
+                }
+                NatProfile::UdpBlocked => Ok(data.len()),
+            }
+        })
+    }
+
+    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async move {
+            let mut rx = self.rx_chan.lock().await;
+            let Some((pkt, src)) = rx.recv().await else {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "sim nat closed"));
+            };
+            let n = pkt.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok((n, src))
+        })
+    }
+}
+
+/// Helper to create a clean default `NatFaultControls`.
+pub fn new_fault_controls() -> Arc<NatFaultControls> {
+    Arc::new(NatFaultControls::default())
+}
+
+/// Dummy helper so tests can easily build synthetic private LAN addresses.
+pub fn fake_lan_addr(last_octet: u8, port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 100, last_octet)), port)
+}

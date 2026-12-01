@@ -1,0 +1,6 @@
+/target
+/dist
+deploy/.env
+**/*.rs.bk
+*.pdb
+.DS_Store

@@ -1,0 +1,24 @@
+[package]
+name = "p2p-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+p2p-proto = { path = "../p2p-proto" }
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+hex.workspace = true
+sha2.workspace = true
+if-addrs.workspace = true
+
+[dev-dependencies]
+p2p-server = { path = "../p2p-server" }
+tracing-subscriber.workspace = true

@@ -1,0 +1,246 @@
+pub mod probe_svc;
+pub mod relay_tcp;
+pub mod relay_udp;
+pub mod signaling_svc;
+
+use anyhow::Result;
+use p2p_proto::crypto::CertFingerprint;
+use p2p_proto::tls::{build_tls13_server_config, SelfSignedIdentity};
+use rand::RngCore;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+
+pub const SERVER_CTRL_ALPN: &[u8] = b"p2premote-ctrl/1";
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+use tracing::info;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub signal_bind: SocketAddr,
+    pub probe_bind: SocketAddr,
+    pub probe_v6_bind: Option<SocketAddr>,
+    pub relay_udp_bind: SocketAddr,
+    pub relay_tcp_bind: SocketAddr,
+    /// Optional advertised IP address in RelayGrant (useful behind cloud NAT / EIP).
+    pub public_ip: Option<IpAddr>,
+    /// Shared secret for HMAC-signed relay route tokens.
+    pub relay_secret: [u8; 32],
+    /// Validity period for issued relay tokens.
+    pub relay_token_ttl_secs: u64,
+    /// Coordinated delay before simultaneous hole-punch burst.
+    pub punch_start_delay_ms: u32,
+    /// Optional directory to persist the server's Ed25519 TLS 1.3 cert & key across restarts.
+    pub cert_dir: Option<PathBuf>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        Self {
+            signal_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            probe_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            probe_v6_bind: None,
+            relay_udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            relay_tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            public_ip: None,
+            relay_secret: secret,
+            relay_token_ttl_secs: 3600,
+            punch_start_delay_ms: 40,
+            cert_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ServerStats {
+    pub addr_probes_answered: AtomicU64,
+    pub udp_relay_binds: AtomicU64,
+    pub udp_relay_packets_forwarded: AtomicU64,
+    pub udp_relay_bytes_forwarded: AtomicU64,
+    pub tcp_relay_binds: AtomicU64,
+    pub tcp_relay_packets_forwarded: AtomicU64,
+    pub tcp_relay_bytes_forwarded: AtomicU64,
+}
+
+impl ServerStats {
+    pub fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            addr_probes_answered: self.addr_probes_answered.load(Ordering::Relaxed),
+            udp_relay_binds: self.udp_relay_binds.load(Ordering::Relaxed),
+            udp_relay_packets_forwarded: self.udp_relay_packets_forwarded.load(Ordering::Relaxed),
+            udp_relay_bytes_forwarded: self.udp_relay_bytes_forwarded.load(Ordering::Relaxed),
+            tcp_relay_binds: self.tcp_relay_binds.load(Ordering::Relaxed),
+            tcp_relay_packets_forwarded: self.tcp_relay_packets_forwarded.load(Ordering::Relaxed),
+            tcp_relay_bytes_forwarded: self.tcp_relay_bytes_forwarded.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StatsSnapshot {
+    pub addr_probes_answered: u64,
+    pub udp_relay_binds: u64,
+    pub udp_relay_packets_forwarded: u64,
+    pub udp_relay_bytes_forwarded: u64,
+    pub tcp_relay_binds: u64,
+    pub tcp_relay_packets_forwarded: u64,
+    pub tcp_relay_bytes_forwarded: u64,
+}
+
+pub struct P2pServerHandle {
+    pub signal_addr: SocketAddr,
+    pub probe_addr: SocketAddr,
+    pub probe_v6_addr: Option<SocketAddr>,
+    pub relay_udp_addr: SocketAddr,
+    pub relay_tcp_addr: SocketAddr,
+    pub tls_cert_fp: CertFingerprint,
+    pub stats: Arc<ServerStats>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl P2pServerHandle {
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl Drop for P2pServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub async fn start_server(cfg: ServerConfig) -> Result<P2pServerHandle> {
+    let identity = match &cfg.cert_dir {
+        Some(dir) => SelfSignedIdentity::load_or_generate(
+            &dir.join("server.cert.der"),
+            &dir.join("server.key.der"),
+            "p2p-server",
+        )?,
+        None => SelfSignedIdentity::generate("p2p-server")?,
+    };
+    let tls_cert_fp = identity.fingerprint;
+
+    let tls_cfg =
+        build_tls13_server_config(&identity, None, vec![SERVER_CTRL_ALPN.to_vec()])?;
+    let tls_acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let signal_listener = TcpListener::bind(cfg.signal_bind).await?;
+    let signal_addr = signal_listener.local_addr()?;
+
+    let probe_socket = Arc::new(UdpSocket::bind(cfg.probe_bind).await?);
+    let probe_addr = probe_socket.local_addr()?;
+
+    let probe_v6 = match cfg.probe_v6_bind {
+        Some(addr) => {
+            let sock = Arc::new(UdpSocket::bind(addr).await?);
+            let local = sock.local_addr()?;
+            Some((sock, local))
+        }
+        None => None,
+    };
+    let probe_v6_addr = probe_v6.as_ref().map(|(_, a)| *a);
+
+    let relay_udp_socket = Arc::new(UdpSocket::bind(cfg.relay_udp_bind).await?);
+    let relay_udp_addr = relay_udp_socket.local_addr()?;
+
+    let relay_tcp_listener = TcpListener::bind(cfg.relay_tcp_bind).await?;
+    let relay_tcp_addr = relay_tcp_listener.local_addr()?;
+
+    let advertised_udp = SocketAddr::new(
+        cfg.public_ip.unwrap_or_else(|| resolve_advertise_ip(relay_udp_addr.ip())),
+        relay_udp_addr.port(),
+    );
+    let advertised_tcp = SocketAddr::new(
+        cfg.public_ip.unwrap_or_else(|| resolve_advertise_ip(relay_tcp_addr.ip())),
+        relay_tcp_addr.port(),
+    );
+
+    let stats = Arc::new(ServerStats::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // 1. Address Probe Service (IPv4)
+    tokio::spawn(probe_svc::run_probe_service(
+        probe_socket,
+        Arc::clone(&stats),
+        shutdown_rx.clone(),
+    ));
+
+    // 1b. Optional Address Probe Service (IPv6)
+    if let Some((sock_v6, _)) = probe_v6 {
+        tokio::spawn(probe_svc::run_probe_service(
+            sock_v6,
+            Arc::clone(&stats),
+            shutdown_rx.clone(),
+        ));
+    }
+
+    // 2. UDP Relay Service (P4)
+    tokio::spawn(relay_udp::run_udp_relay(
+        relay_udp_socket,
+        cfg.relay_secret,
+        Arc::clone(&stats),
+        shutdown_rx.clone(),
+    ));
+
+    // 3. TCP/TLS Relay Service (P5)
+    tokio::spawn(relay_tcp::run_tcp_relay(
+        relay_tcp_listener,
+        tls_acceptor.clone(),
+        cfg.relay_secret,
+        Arc::clone(&stats),
+        shutdown_rx.clone(),
+    ));
+
+    // 4. Signaling Service (TCP/TLS)
+    let sig_ctx = signaling_svc::SignalingContext {
+        relay_secret: cfg.relay_secret,
+        relay_token_ttl_secs: cfg.relay_token_ttl_secs,
+        advertised_udp: Some(advertised_udp),
+        advertised_tcp: Some(advertised_tcp),
+        tls_cert_fp,
+        punch_start_delay_ms: cfg.punch_start_delay_ms,
+    };
+    tokio::spawn(signaling_svc::run_signaling_server(
+        signal_listener,
+        tls_acceptor,
+        sig_ctx,
+        shutdown_rx,
+    ));
+
+    info!(
+        %signal_addr,
+        %probe_addr,
+        %relay_udp_addr,
+        %relay_tcp_addr,
+        %tls_cert_fp,
+        "p2p-server started"
+    );
+
+    Ok(P2pServerHandle {
+        signal_addr,
+        probe_addr,
+        probe_v6_addr,
+        relay_udp_addr,
+        relay_tcp_addr,
+        tls_cert_fp,
+        stats,
+        shutdown_tx,
+    })
+}
+
+fn resolve_advertise_ip(ip: IpAddr) -> IpAddr {
+    if ip.is_unspecified() {
+        match ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        }
+    } else {
+        ip
+    }
+}

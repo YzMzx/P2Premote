@@ -1,0 +1,431 @@
+use anyhow::Result;
+use bytes::Bytes;
+use clap::{Parser, Subcommand};
+use p2p_core::{NodeConfig, P2pNode, PathEvent, RemoteSession};
+use p2p_proto::app::{
+    AudioCodec, AuthControlMsg, ClipboardMime, ClipboardSyncMsg, MouseButton, MouseMoveMode,
+    PermissionBits, ReliableInputEvent, VideoCodec,
+};
+use p2p_proto::crypto::CertFingerprint;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "p2p-cli",
+    about = "P2Premote pure-Rust TLS 1.3 QUIC P2P CLI diagnostic tool"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run as Host (Responder): register with signaling server and accept authenticated QUIC sessions.
+    Host {
+        #[arg(long)]
+        peer_id: String,
+        #[arg(long)]
+        signal: SocketAddr,
+        #[arg(long)]
+        probe_v4: Option<SocketAddr>,
+        #[arg(long)]
+        probe_v6: Option<SocketAddr>,
+        #[arg(long)]
+        server_fp: Option<String>,
+        /// Access secret required by remote clients on AuthControl stream.
+        #[arg(long, default_value = "p2premote-dev-secret")]
+        secret: String,
+        /// Optional directory to save incoming transferred files.
+        #[arg(long)]
+        download_dir: Option<PathBuf>,
+    },
+    /// Run as Client (Initiator): connect via P0..P5 parallel probing and verify TLS 1.3 + all 8 QUIC channels.
+    Connect {
+        #[arg(long)]
+        peer_id: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        signal: SocketAddr,
+        #[arg(long)]
+        probe_v4: Option<SocketAddr>,
+        #[arg(long)]
+        probe_v6: Option<SocketAddr>,
+        #[arg(long)]
+        server_fp: Option<String>,
+        /// Access secret matching the Host's --secret.
+        #[arg(long, default_value = "p2premote-dev-secret")]
+        secret: String,
+        #[arg(long, default_value_t = 5)]
+        pings: usize,
+        /// Optional local file path to transfer to the Host over StreamKind::FileTransfer.
+        #[arg(long)]
+        send_file: Option<PathBuf>,
+    },
+}
+
+fn build_cfg(
+    peer_id: String,
+    signal: SocketAddr,
+    probe_v4: Option<SocketAddr>,
+    probe_v6: Option<SocketAddr>,
+    server_fp: Option<String>,
+) -> Result<NodeConfig> {
+    let mut cfg = NodeConfig::new(peer_id, signal);
+    cfg.probe_v4_addr = probe_v4;
+    cfg.probe_v6_addr = probe_v6;
+    if let Some(fp) = server_fp {
+        cfg.server_cert_fp = Some(CertFingerprint::from_hex(&fp)?);
+    }
+    Ok(cfg)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Host {
+            peer_id,
+            signal,
+            probe_v4,
+            probe_v6,
+            server_fp,
+            secret,
+            download_dir,
+        } => {
+            let cfg = build_cfg(peer_id, signal, probe_v4, probe_v6, server_fp)?;
+            let node = P2pNode::start(cfg).await?;
+            println!(
+                "Host '{}' online | local_v4={} | cert_fp={}",
+                node.peer_id(),
+                node.local_v4_addr(),
+                node.cert_fingerprint()
+            );
+            println!("Waiting for incoming TLS 1.3 P2P QUIC sessions...");
+
+            loop {
+                let raw_session = node.accept().await?;
+                let tls = raw_session.tls_info();
+                println!(
+                    "Accepted QUIC session {:?} from '{}' | {} alpn={:?} peer_fp={:?}",
+                    raw_session.session_id(),
+                    raw_session.peer_id(),
+                    tls.tls_version,
+                    tls.alpn,
+                    tls.peer_cert_fp
+                );
+
+                let sec = secret.clone();
+                let dl_dir = download_dir.clone();
+                tokio::spawn(async move {
+                    let (remote, mut channels) = match RemoteSession::accept_host(
+                        raw_session,
+                        &sec,
+                        PermissionBits::ALL,
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("  [AUTH REJECTED] {err}");
+                            return;
+                        }
+                    };
+                    let remote = std::sync::Arc::new(remote);
+                    println!(
+                        "  [AUTH OK] client={:?} perms={:?} active_path={:?}",
+                        remote.remote_client_name(),
+                        remote.granted_permissions(),
+                        remote.active_path()
+                    );
+
+                    // Path switch observer
+                    let mut events = remote.subscribe_path_events();
+                    tokio::spawn(async move {
+                        while let Ok(evt) = events.recv().await {
+                            if let PathEvent::Switched {
+                                from, to, rtt_ms, ..
+                            } = evt
+                            {
+                                println!("  [PATH SWITCH] {from:?} -> {to:?} (rtt={rtt_ms:?} ms)");
+                            }
+                        }
+                    });
+
+                    // Control command handler (responds to RequestKeyframe with a synthetic H.264 video frame + Opus audio frame)
+                    let remote_ctrl = std::sync::Arc::clone(&remote);
+                    tokio::spawn(async move {
+                        while let Some(msg) = channels.control_rx.recv().await {
+                            println!("  [CONTROL RX] {msg:?}");
+                            if matches!(msg, AuthControlMsg::RequestKeyframe) {
+                                let fake_frame = vec![0x67u8; 4096];
+                                let _ = remote_ctrl.send_video_frame(
+                                    1,
+                                    1_000,
+                                    VideoCodec::H264,
+                                    true,
+                                    &fake_frame,
+                                );
+                                let _ = remote_ctrl.send_audio_frame(
+                                    1,
+                                    1_000,
+                                    AudioCodec::Opus,
+                                    2,
+                                    48,
+                                    Bytes::from_static(b"opus-realtime-audio-packet"),
+                                );
+                            }
+                        }
+                    });
+
+                    // MouseMove datagram logger
+                    tokio::spawn(async move {
+                        while let Some(mv) = channels.mouse_move_rx.recv().await {
+                            println!("  [DGRAM MOUSE MOVE] {mv:?}");
+                        }
+                    });
+
+                    // Reliable input logger
+                    tokio::spawn(async move {
+                        while let Some(ev) = channels.input_rx.recv().await {
+                            println!("  [STREAM INPUT] {ev:?}");
+                        }
+                    });
+
+                    // Clipboard sync echo
+                    let remote_clip = std::sync::Arc::clone(&remote);
+                    tokio::spawn(async move {
+                        while let Some(clip) = channels.clipboard_rx.recv().await {
+                            println!(
+                                "  [STREAM CLIPBOARD] rev={} mime={:?} bytes={}",
+                                clip.revision,
+                                clip.mime,
+                                clip.data.len()
+                            );
+                            let reply = ClipboardSyncMsg::new(
+                                clip.revision + 1,
+                                ClipboardMime::TextUtf8,
+                                format!("host-ack:{}", String::from_utf8_lossy(&clip.data)),
+                            );
+                            let _ = remote_clip.send_clipboard(&reply).await;
+                        }
+                    });
+
+                    // File transfer receiver
+                    tokio::spawn(async move {
+                        while let Some(incoming) = channels.incoming_files_rx.recv().await {
+                            println!(
+                                "  [STREAM FILE OFFER] id={} name='{}' size={}",
+                                incoming.transfer_id, incoming.file_name, incoming.total_size
+                            );
+                            if let Some(ref dir) = dl_dir {
+                                let Some(safe_name) = incoming.safe_file_name() else {
+                                    eprintln!(
+                                        "  [STREAM FILE REJECT] unsafe filename '{}'",
+                                        incoming.file_name
+                                    );
+                                    let _ = incoming.reject("unsafe file name").await;
+                                    continue;
+                                };
+                                let dest = dir.join(safe_name);
+                                match incoming.accept_to_path(&dest, 0).await {
+                                    Ok(sum) => println!(
+                                        "  [STREAM FILE SAVED] {} ({} bytes, sha256={})",
+                                        dest.display(),
+                                        sum.total_bytes,
+                                        hex::encode(sum.sha256)
+                                    ),
+                                    Err(err) => eprintln!("  [STREAM FILE ERR] {err}"),
+                                }
+                            } else {
+                                match incoming.accept_to_bytes().await {
+                                    Ok(rx) => println!(
+                                        "  [STREAM FILE VERIFIED] '{}' ({} bytes, sha256={})",
+                                        rx.summary.file_name,
+                                        rx.summary.total_bytes,
+                                        hex::encode(rx.summary.sha256)
+                                    ),
+                                    Err(err) => eprintln!("  [STREAM FILE ERR] {err}"),
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        Command::Connect {
+            peer_id,
+            target,
+            signal,
+            probe_v4,
+            probe_v6,
+            server_fp,
+            secret,
+            pings,
+            send_file,
+        } => {
+            let cfg = build_cfg(peer_id.clone(), signal, probe_v4, probe_v6, server_fp)?;
+            let node = P2pNode::start(cfg).await?;
+            let t0 = Instant::now();
+            let raw_session = node.connect(&target).await?;
+            let elapsed = t0.elapsed();
+            let tls = raw_session.tls_info();
+
+            println!(
+                "Connected to '{}' in {:.1} ms | session={:?}",
+                target,
+                elapsed.as_secs_f64() * 1000.0,
+                raw_session.session_id()
+            );
+            println!(
+                "Security: {} | ALPN={:?} | PeerCertFP={:?}",
+                tls.tls_version, tls.alpn, tls.peer_cert_fp
+            );
+            if let Some(ap) = raw_session.active_path() {
+                println!(
+                    "Active Path: {} ({:?}) rtt={:?} ms",
+                    ap.priority.short_code(),
+                    ap.route,
+                    ap.rtt_ms
+                );
+            }
+
+            // 1. AuthControl handshake over QUIC Stream
+            let (remote, mut channels) = RemoteSession::connect_client(
+                raw_session,
+                peer_id,
+                &secret,
+                PermissionBits::ALL,
+            )
+            .await?;
+            println!(
+                "[Stream:AuthControl] Authenticated | granted_permissions={:?}",
+                remote.granted_permissions()
+            );
+
+            // 2. Request video keyframe & audio from Host -> verify QUIC Datagram Video + Audio
+            remote.send_control(&AuthControlMsg::RequestKeyframe).await?;
+            let video = tokio::time::timeout(Duration::from_secs(3), channels.video_rx.recv())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("video channel closed"))?;
+            let audio = tokio::time::timeout(Duration::from_secs(3), channels.audio_rx.recv())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("audio channel closed"))?;
+            println!(
+                "[Datagram:Video] frame={} codec={:?} keyframe={} chunks={} bytes={}",
+                video.frame_id,
+                video.codec,
+                video.is_keyframe,
+                video.chunk_count,
+                video.payload.len()
+            );
+            println!(
+                "[Datagram:Audio] seq={} codec={:?} {}ch {}kHz bytes={}",
+                audio.seq,
+                audio.codec,
+                audio.channels,
+                audio.sample_rate_khz,
+                audio.payload.len()
+            );
+
+            // 3. MouseMove QUIC Datagram
+            remote.send_mouse_move(1, MouseMoveMode::AbsoluteNormalized, 0, 32768, 16384)?;
+            println!("[Datagram:MouseMove] sent seq=1 (32768, 16384)");
+
+            // 4. NetProbe QUIC Datagram
+            for i in 0..pings {
+                let res = remote.probe_network(64, Duration::from_secs(2)).await?;
+                println!(
+                    "[Datagram:NetProbe #{i}] probe_id={} bytes={} RTT={:.2} ms | active={:?}",
+                    res.probe_id,
+                    res.payload_bytes,
+                    res.rtt.as_secs_f64() * 1000.0,
+                    remote.active_path().map(|p| p.priority)
+                );
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+
+            // 5. Reliable Keyboard & Mouse Button QUIC Stream
+            remote
+                .send_input(ReliableInputEvent::Key {
+                    seq: 1,
+                    scancode: 0x1E,
+                    keycode: 65,
+                    pressed: true,
+                    modifiers: 0,
+                })
+                .await?;
+            remote
+                .send_input(ReliableInputEvent::MouseButton {
+                    seq: 2,
+                    button: MouseButton::Left,
+                    pressed: true,
+                    display_id: 0,
+                    x_norm: 32768,
+                    y_norm: 16384,
+                })
+                .await?;
+            println!("[Stream:InputReliable] sent Key + MouseButton events");
+
+            // 6. ClipboardSync QUIC Stream
+            remote
+                .send_clipboard(&ClipboardSyncMsg::new(
+                    1,
+                    ClipboardMime::TextUtf8,
+                    "hello-from-p2p-cli",
+                ))
+                .await?;
+            let clip_reply =
+                tokio::time::timeout(Duration::from_secs(3), channels.clipboard_rx.recv())
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("clipboard channel closed"))?;
+            println!(
+                "[Stream:ClipboardSync] echo rev={} text='{}'",
+                clip_reply.revision,
+                String::from_utf8_lossy(&clip_reply.data)
+            );
+
+            // 7. FileTransfer QUIC Stream
+            let file_summary = if let Some(path) = send_file {
+                remote.send_file_path(&path).await?
+            } else {
+                let sample = vec![0x5Au8; 64 * 1024];
+                remote.send_file_bytes("diag-sample.bin", &sample).await?
+            };
+            println!(
+                "[Stream:FileTransfer] '{}' verified ({} bytes, sha256={})",
+                file_summary.file_name,
+                file_summary.total_bytes,
+                hex::encode(file_summary.sha256)
+            );
+
+            println!("
+All candidate paths:");
+            for p in remote.all_paths() {
+                println!(
+                    "  [#{:2}] {} {:?} state={:?} rtt={:?}ms tx={} rx={}",
+                    p.path_id,
+                    p.priority.short_code(),
+                    p.route,
+                    p.state,
+                    p.rtt_ms,
+                    p.tx_packets,
+                    p.rx_packets
+                );
+            }
+            remote.close();
+            node.shutdown();
+        }
+    }
+    Ok(())
+}

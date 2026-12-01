@@ -1,0 +1,15 @@
+[package]
+name = "p2p-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+p2p-proto = { path = "../p2p-proto" }
+p2p-core = { path = "../p2p-core" }
+tokio.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+hex.workspace = true

@@ -1,0 +1,30 @@
+services:
+  p2p-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: p2premote-server
+    restart: unless-stopped
+    stop_grace_period: 10s
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      P2P_SIGNAL_BIND: 0.0.0.0:7000
+      P2P_PROBE_BIND: 0.0.0.0:7001
+      P2P_RELAY_UDP_BIND: 0.0.0.0:7002
+      P2P_RELAY_TCP_BIND: 0.0.0.0:7003
+      # Optional: set your VPS public IPv4 so relay grants advertise it directly
+      P2P_PUBLIC_IP: ${P2P_PUBLIC_IP:-}
+      # Optional: 64-char hex HMAC secret for relay route tokens (recommended in production)
+      P2P_RELAY_SECRET: ${P2P_RELAY_SECRET:-}
+      # Optional: enable IPv6 address probe (e.g. [::]:7001 when IPv6 networking is enabled)
+      P2P_PROBE_V6_BIND: ${P2P_PROBE_V6_BIND:-}
+    ports:
+      - "${P2P_SIGNAL_PORT:-7000}:7000/tcp"
+      - "${P2P_PROBE_PORT:-7001}:7001/udp"
+      - "${P2P_RELAY_UDP_PORT:-7002}:7002/udp"
+      - "${P2P_RELAY_TCP_PORT:-7003}:7003/tcp"
+    volumes:
+      - p2p_certs:/var/lib/p2premote/certs
+
+volumes:
+  p2p_certs:
