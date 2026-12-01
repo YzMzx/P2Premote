@@ -14,6 +14,7 @@ pub const MAX_AUTH_CTRL_FRAME: usize = 65_536;
 pub const MAX_INPUT_FRAME: usize = 256;
 pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_FILE_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB
+pub const MAX_VIDEO_STREAM_FRAME: usize = 8 * 1024 * 1024; // 8 MiB per encoded frame
 
 /// Recommended payload per VideoChunk inside a SAFE_QUIC_MTU (1200B) QUIC Datagram.
 pub const DEFAULT_VIDEO_CHUNK_PAYLOAD: usize = 1080;
@@ -388,6 +389,8 @@ pub enum StreamKind {
     ClipboardSync = 0x03,
     /// Dedicated stream per file transfer.
     FileTransfer = 0x04,
+    /// Reliable ordered low-latency video stream (per-GOP H.264 / full-frame JPEG, eliminates datagram burst loss).
+    VideoStream = 0x05,
 }
 
 impl TryFrom<u8> for StreamKind {
@@ -398,6 +401,7 @@ impl TryFrom<u8> for StreamKind {
             0x02 => Ok(Self::InputReliable),
             0x03 => Ok(Self::ClipboardSync),
             0x04 => Ok(Self::FileTransfer),
+            0x05 => Ok(Self::VideoStream),
             other => Err(ProtoError::InvalidKind(other)),
         }
     }
@@ -1047,4 +1051,73 @@ pub async fn read_file_frame<R: AsyncRead + Unpin>(
         }
         other => Err(ProtoError::InvalidKind(other)),
     }
+}
+
+/// Complete encoded video frame carried over a reliable `StreamKind::VideoStream` QUIC stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoStreamFrame {
+    pub frame_id: u32,
+    pub pts_us: u64,
+    pub codec: VideoCodec,
+    pub is_keyframe: bool,
+    pub payload: Bytes,
+}
+
+/// Writes a framed video packet on `StreamKind::VideoStream`:
+/// `[u32 payload_len][u32 frame_id][u64 pts_us][u8 codec][u8 flags][payload]`.
+pub async fn write_video_stream_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame_id: u32,
+    pts_us: u64,
+    codec: VideoCodec,
+    is_keyframe: bool,
+    payload: &[u8],
+) -> Result<(), ProtoError> {
+    if payload.len() > MAX_VIDEO_STREAM_FRAME {
+        return Err(ProtoError::PayloadTooLarge {
+            actual: payload.len(),
+            max: MAX_VIDEO_STREAM_FRAME,
+        });
+    }
+    let mut hdr = [0u8; 18];
+    hdr[0..4].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    hdr[4..8].copy_from_slice(&frame_id.to_be_bytes());
+    hdr[8..16].copy_from_slice(&pts_us.to_be_bytes());
+    hdr[16] = codec as u8;
+    hdr[17] = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+    writer.write_all(&hdr).await?;
+    if !payload.is_empty() {
+        writer.write_all(payload).await?;
+    }
+    Ok(())
+}
+
+/// Reads one framed video packet from `StreamKind::VideoStream`.
+pub async fn read_video_stream_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<VideoStreamFrame, ProtoError> {
+    let mut hdr = [0u8; 18];
+    reader.read_exact(&mut hdr).await?;
+    let payload_len = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    if payload_len > MAX_VIDEO_STREAM_FRAME {
+        return Err(ProtoError::PayloadTooLarge {
+            actual: payload_len,
+            max: MAX_VIDEO_STREAM_FRAME,
+        });
+    }
+    let frame_id = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+    let pts_us = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+    let codec = VideoCodec::try_from(hdr[16])?;
+    let is_keyframe = (hdr[17] & VIDEO_FLAG_KEYFRAME) != 0;
+    let mut buf = vec![0u8; payload_len];
+    if payload_len > 0 {
+        reader.read_exact(&mut buf).await?;
+    }
+    Ok(VideoStreamFrame {
+        frame_id,
+        pts_us,
+        codec,
+        is_keyframe,
+        payload: Bytes::from(buf),
+    })
 }

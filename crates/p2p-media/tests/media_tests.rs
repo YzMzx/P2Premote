@@ -83,6 +83,68 @@ fn auto_encoder_and_decoder_work_end_to_end() {
 }
 
 #[test]
+fn bgra_encode_and_midstream_keyframe_request_never_breaks_h264() {
+    let w = 640u32;
+    let h = 360u32;
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            bgra[i] = 140;
+            bgra[i + 1] = ((y * 255) / h) as u8;
+            bgra[i + 2] = ((x * 255) / w) as u8;
+            bgra[i + 3] = 255;
+        }
+    }
+
+    let mut enc = AutoVideoEncoder::new(VideoEncoderPreference::Auto, 4000, 30);
+    let mut dec = AutoVideoDecoder::new();
+    let mut initial_codec = None;
+    let mut decoded_after_kf = 0usize;
+
+    for i in 0..24 {
+        // Trigger a mid-stream RequestKeyframe (historically broke async HW MFT via COMMAND_FLUSH!)
+        if i == 8 {
+            enc.request_keyframe();
+            enc.set_bitrate(2500);
+        }
+        let pkts = enc.encode_bgra_packets(w, h, &bgra).unwrap();
+        for pkt in pkts {
+            if initial_codec.is_none() {
+                initial_codec = Some(pkt.codec);
+            }
+            // Codec must NOT silently degrade to JPEG after mid-stream keyframe request!
+            assert_eq!(
+                Some(pkt.codec),
+                initial_codec,
+                "encoder degraded mid-stream from {:?} to {:?} (hw_err={:?})",
+                initial_codec,
+                pkt.codec,
+                enc.last_hw_error()
+            );
+            if let Ok(Some(out)) = dec.decode(pkt.codec, &pkt.data) {
+                assert_eq!((out.width, out.height), (w, h));
+                if i >= 8 {
+                    decoded_after_kf += 1;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        decoded_after_kf > 0,
+        "must continue decoding smoothly after mid-stream keyframe request"
+    );
+    println!(
+        "Mid-stream keyframe test OK: backend={} codec={:?} decoded_after_kf={} hw_err={:?}",
+        enc.active_codec_name(),
+        initial_codec,
+        decoded_after_kf,
+        enc.last_hw_error()
+    );
+}
+
+#[test]
 fn screen_capturer_initializes_and_downscales() {
     let f = make_gradient_frame(1920, 1080).downscale_if_needed(1280, 720);
     assert_eq!(f.width, 1280);

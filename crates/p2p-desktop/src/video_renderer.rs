@@ -77,6 +77,7 @@ pub struct WgpuVideoRenderer {
     frame_width: u32,
     frame_height: u32,
     has_frame: bool,
+    last_ndc_rect: Option<[f32; 4]>,
 }
 
 impl WgpuVideoRenderer {
@@ -208,6 +209,7 @@ impl WgpuVideoRenderer {
             frame_width: 2,
             frame_height: 2,
             has_frame: false,
+            last_ndc_rect: None,
         }
     }
 
@@ -313,7 +315,7 @@ impl WgpuVideoRenderer {
 
     /// Computes fitted physical viewport rectangle below `top_inset_px` and updates GPU uniform.
     pub fn compute_viewport(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         win_w: u32,
         win_h: u32,
@@ -339,13 +341,11 @@ impl WgpuVideoRenderer {
         let ndc_y1 = 1.0 - (y / hf) * 2.0; // top in NDC
         let ndc_y0 = 1.0 - ((y + draw_h) / hf) * 2.0; // bottom in NDC
 
-        queue.write_buffer(
-            &self.uniform_buf,
-            0,
-            bytemuck::bytes_of(&RectUniform {
-                rect: [ndc_x0, ndc_y0, ndc_x1, ndc_y1],
-            }),
-        );
+        let rect = [ndc_x0, ndc_y0, ndc_x1, ndc_y1];
+        if self.last_ndc_rect != Some(rect) {
+            queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&RectUniform { rect }));
+            self.last_ndc_rect = Some(rect);
+        }
 
         VideoViewportRect {
             x,

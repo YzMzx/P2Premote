@@ -1921,6 +1921,7 @@ dependencies = [
  "rand 0.8.8",
  "rustls",
  "sha2",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

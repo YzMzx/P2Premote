@@ -1,14 +1,15 @@
 use anyhow::{Context, Result};
-use p2p_core::{NodeConfig, P2pNode, RemoteSession};
+use bytes::Bytes;
+use p2p_core::{NodeConfig, P2pNode, ReassembledVideoFrame, RemoteSession};
 use p2p_media::{
     AudioCapturer, AudioPlayer, AutoVideoDecoder, AutoVideoEncoder, DecodedVideoFrame,
-    ScreenCapturer, SystemClipboard, SystemInputInjector, VideoEncoderPreference,
+    HighResTimerGuard, ScreenCapturer, SystemClipboard, SystemInputInjector, VideoEncoderPreference,
 };
 use p2p_proto::app::{
     AuthControlMsg, MouseMoveMode, PermissionBits, ReliableInputEvent, VideoCodec,
 };
 use p2p_proto::crypto::CertFingerprint;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -96,6 +97,7 @@ pub struct SharedSessionState {
     pub rtt_ms: Mutex<Option<f64>>,
     pub fps: Mutex<f32>,
     pub mbps: Mutex<f32>,
+    pub dropped_frames: AtomicU64,
     pub latest_frame: Mutex<Option<DecodedVideoFrame>>,
     pub frame_generation: AtomicU64,
     pub logs: Mutex<VecDeque<String>>,
@@ -114,6 +116,7 @@ impl Default for SharedSessionState {
             rtt_ms: Mutex::new(None),
             fps: Mutex::new(0.0),
             mbps: Mutex::new(0.0),
+            dropped_frames: AtomicU64::new(0),
             latest_frame: Mutex::new(None),
             frame_generation: AtomicU64::new(0),
             logs: Mutex::new(VecDeque::with_capacity(64)),
@@ -149,24 +152,119 @@ impl WorkerHandle {
     }
 }
 
-/// Launches the async P2P Client or Host session on a dedicated background Tokio runtime thread.
+/// Codec-aware handoff queue between the QUIC receive task and the blocking video decode thread:
+/// - Independent keyframes (JPEG/RGBA): 1-slot latest-frame overwrite (zero queue lag).
+/// - Inter-frame H.264: ordered bounded FIFO; on overflow skips to next IDR and triggers PLI.
+struct DecodeQueue {
+    inner: Mutex<DecodeQueueInner>,
+    cv: Condvar,
+}
+
+struct DecodeQueueInner {
+    frames: VecDeque<ReassembledVideoFrame>,
+    closed: bool,
+    wait_for_h264_idr: bool,
+}
+
+impl DecodeQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(DecodeQueueInner {
+                frames: VecDeque::with_capacity(8),
+                closed: false,
+                wait_for_h264_idr: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Returns `true` if an H.264 overflow occurred and caller should request a keyframe.
+    fn push(&self, frame: ReassembledVideoFrame) -> bool {
+        let mut g = self.inner.lock();
+        if g.closed {
+            return false;
+        }
+        let mut need_pli = false;
+        if frame.codec == VideoCodec::H264 {
+            if g.wait_for_h264_idr {
+                if frame.is_keyframe {
+                    g.wait_for_h264_idr = false;
+                } else {
+                    return false;
+                }
+            }
+            if g.frames.len() >= 12 {
+                g.frames.clear();
+                if frame.is_keyframe {
+                    g.frames.push_back(frame);
+                } else {
+                    g.wait_for_h264_idr = true;
+                    need_pli = true;
+                }
+            } else {
+                g.frames.push_back(frame);
+            }
+        } else {
+            // Independent frame (JPEG / RawRgba): keep ONLY the newest frame for lowest latency.
+            g.frames.clear();
+            g.frames.push_back(frame);
+        }
+        self.cv.notify_one();
+        need_pli
+    }
+
+    fn pop_blocking(&self) -> Option<ReassembledVideoFrame> {
+        let mut g = self.inner.lock();
+        loop {
+            if let Some(f) = g.frames.pop_front() {
+                return Some(f);
+            }
+            if g.closed {
+                return None;
+            }
+            self.cv.wait(&mut g);
+        }
+    }
+
+    fn close(&self) {
+        let mut g = self.inner.lock();
+        g.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+struct OutboundVideoPacket {
+    frame_id: u32,
+    pts_us: u64,
+    codec: VideoCodec,
+    is_keyframe: bool,
+    data: Bytes,
+}
+
+/// Spawns a background Tokio runtime thread running either Client or Host mode.
 pub fn spawn_session_worker(
     params: SessionParams,
     shared: Arc<SharedSessionState>,
+    wake_ui: Arc<dyn Fn() + Send + Sync>,
 ) -> WorkerHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     shared.running.store(true, Ordering::SeqCst);
     shared.connected.store(false, Ordering::SeqCst);
+    shared.dropped_frames.store(0, Ordering::Relaxed);
     shared
         .audio_enabled
         .store(params.audio_enabled, Ordering::SeqCst);
     *shared.latest_frame.lock() = None;
     shared.set_status(match params.mode {
-        AppMode::Client => format!("Connecting to '{}' via {}...", params.target_peer_id, params.signal_addr),
+        AppMode::Client => format!(
+            "Connecting to '{}' via {}...",
+            params.target_peer_id, params.signal_addr
+        ),
         AppMode::Host => format!("Starting Host '{}' on {}...", params.peer_id, params.signal_addr),
     });
+    wake_ui();
 
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -177,14 +275,20 @@ pub fn spawn_session_worker(
             Err(err) => {
                 shared.set_status(format!("Failed to start Tokio runtime: {err}"));
                 shared.running.store(false, Ordering::SeqCst);
+                wake_ui();
                 return;
             }
         };
 
         rt.block_on(async move {
             let res = match params.mode {
-                AppMode::Client => run_client(params, Arc::clone(&shared), cmd_rx, shutdown_rx).await,
-                AppMode::Host => run_host(params, Arc::clone(&shared), shutdown_rx).await,
+                AppMode::Client => {
+                    run_client(params, Arc::clone(&shared), Arc::clone(&wake_ui), cmd_rx, shutdown_rx)
+                        .await
+                }
+                AppMode::Host => {
+                    run_host(params, Arc::clone(&shared), Arc::clone(&wake_ui), shutdown_rx).await
+                }
             };
             if let Err(err) = res {
                 shared.set_status(format!("Session ended with error: {err:#}"));
@@ -193,6 +297,7 @@ pub fn spawn_session_worker(
             }
             shared.connected.store(false, Ordering::SeqCst);
             shared.running.store(false, Ordering::SeqCst);
+            wake_ui();
         });
     });
 
@@ -239,18 +344,36 @@ fn build_node_cfg(params: &SessionParams) -> Result<NodeConfig> {
 async fn run_client(
     params: SessionParams,
     shared: Arc<SharedSessionState>,
+    wake_ui: Arc<dyn Fn() + Send + Sync>,
     mut cmd_rx: mpsc::UnboundedReceiver<UiToWorkerCmd>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let cfg = build_node_cfg(&params)?;
-    let node = P2pNode::start(cfg).await?;
+    let node = tokio::select! {
+        _ = shutdown_rx.changed() => {
+            if *shutdown_rx.borrow() { return Ok(()); }
+            anyhow::bail!("cancelled");
+        }
+        res = P2pNode::start(cfg) => res?,
+    };
     shared.push_log(format!(
         "Registered as '{}' | cert_fp={}",
         node.peer_id(),
         node.cert_fingerprint()
     ));
+    shared.push_log(format!(
+        "Dialing peer '{}' (P0..P5 parallel probe)...",
+        params.target_peer_id
+    ));
+    wake_ui();
 
-    let raw = node.connect(params.target_peer_id.trim()).await?;
+    let raw = tokio::select! {
+        _ = shutdown_rx.changed() => {
+            node.shutdown();
+            return Ok(());
+        }
+        res = node.connect(params.target_peer_id.trim()) => res?,
+    };
     let tls = raw.tls_info();
     *shared.tls_summary.lock() = format!(
         "{} | ALPN={} | Peer={}",
@@ -271,6 +394,7 @@ async fn run_client(
     let remote = Arc::new(remote);
     shared.connected.store(true, Ordering::SeqCst);
     shared.set_status(format!("Connected to '{}'", params.target_peer_id));
+    wake_ui();
 
     // Request initial video profile & keyframe
     let desired_codec = match params.encoder_pref {
@@ -293,22 +417,39 @@ async fn run_client(
         })
         .await;
 
-    // 1. Video decode task (dedicated blocking thread to keep Tokio runtime responsive)
-    let (vid_tx, mut vid_rx) = mpsc::channel(4);
-    let shared_vid = Arc::clone(&shared);
+    // 1. Codec-aware video decode pipeline (dedicated blocking thread + immediate UI wake)
+    let dec_queue = DecodeQueue::new();
+    let dq_feeder = Arc::clone(&dec_queue);
+    let pli_remote = Arc::clone(&remote);
     tokio::spawn(async move {
+        let mut last_pli: Option<Instant> = None;
         while let Some(frame) = channels.video_rx.recv().await {
-            // Drop stale queued frames if decoder is busy
-            let _ = vid_tx.try_send(frame);
+            if dq_feeder.push(frame) {
+                let ok_pli = last_pli
+                    .map(|t| t.elapsed() >= Duration::from_millis(500))
+                    .unwrap_or(true);
+                if ok_pli {
+                    last_pli = Some(Instant::now());
+                    let _ = pli_remote
+                        .send_control(&AuthControlMsg::RequestKeyframe)
+                        .await;
+                }
+            }
         }
+        dq_feeder.close();
     });
+
+    let shared_vid = Arc::clone(&shared);
+    let wake_vid = Arc::clone(&wake_ui);
+    let dq_consumer = Arc::clone(&dec_queue);
+    let vid_stat_remote = Arc::clone(&remote);
     std::thread::spawn(move || {
         let mut decoder = AutoVideoDecoder::new();
         let mut frames_in_sec = 0u32;
         let mut bytes_in_sec = 0usize;
         let mut last_stat = Instant::now();
 
-        while let Some(vframe) = vid_rx.blocking_recv() {
+        while let Some(vframe) = dq_consumer.pop_blocking() {
             bytes_in_sec += vframe.payload.len();
             let codec_label = match vframe.codec {
                 VideoCodec::H264 => "H.264",
@@ -321,11 +462,23 @@ async fn run_client(
             };
             match decoder.decode(vframe.codec, &vframe.payload) {
                 Ok(Some(decoded)) => {
-                    *shared_vid.codec_summary.lock() =
-                        format!("{} ({}x{})", codec_label, decoded.width, decoded.height);
+                    let rx_stats = vid_stat_remote.video_rx_stats();
+                    let mode_tag = if rx_stats.stream_frames_received > 0 {
+                        "Stream"
+                    } else {
+                        "Dgram"
+                    };
+                    *shared_vid.codec_summary.lock() = format!(
+                        "{} {} ({}x{})",
+                        codec_label, mode_tag, decoded.width, decoded.height
+                    );
+                    shared_vid
+                        .dropped_frames
+                        .store(rx_stats.frames_dropped_incomplete, Ordering::Relaxed);
                     *shared_vid.latest_frame.lock() = Some(decoded);
                     shared_vid.frame_generation.fetch_add(1, Ordering::Release);
                     frames_in_sec += 1;
+                    wake_vid();
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -340,6 +493,7 @@ async fn run_client(
                 frames_in_sec = 0;
                 bytes_in_sec = 0;
                 last_stat = Instant::now();
+                wake_vid();
             }
         }
     });
@@ -422,6 +576,7 @@ async fn run_client(
     // 5. Periodic NetProbe + active path telemetry updater
     let probe_remote = Arc::clone(&remote);
     let shared_probe = Arc::clone(&shared);
+    let wake_probe = Arc::clone(&wake_ui);
     let mut probe_shut = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -436,9 +591,14 @@ async fn run_client(
                             p.route
                         );
                     }
+                    shared_probe.dropped_frames.store(
+                        probe_remote.video_rx_stats().frames_dropped_incomplete,
+                        Ordering::Relaxed,
+                    );
                     if let Ok(res) = probe_remote.probe_network(32, Duration::from_secs(2)).await {
                         *shared_probe.rtt_ms.lock() = Some(res.rtt.as_secs_f64() * 1000.0);
                     }
+                    wake_probe();
                 }
             }
         }
@@ -504,6 +664,7 @@ async fn run_client(
         }
     }
 
+    dec_queue.close();
     remote.close();
     node.shutdown();
     Ok(())
@@ -512,10 +673,16 @@ async fn run_client(
 async fn run_host(
     params: SessionParams,
     shared: Arc<SharedSessionState>,
+    wake_ui: Arc<dyn Fn() + Send + Sync>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let cfg = build_node_cfg(&params)?;
-    let node = P2pNode::start(cfg).await?;
+    let node = tokio::select! {
+        _ = shutdown_rx.changed() => {
+            return Ok(());
+        }
+        res = P2pNode::start(cfg) => res?,
+    };
     *shared.tls_summary.lock() = format!(
         "TLSv1.3 | HostID={} | CertFP={}",
         node.peer_id(),
@@ -525,6 +692,7 @@ async fn run_host(
         "Host '{}' online — waiting for remote controller...",
         node.peer_id()
     ));
+    wake_ui();
 
     loop {
         let raw_session = tokio::select! {
@@ -537,6 +705,7 @@ async fn run_host(
 
         let peer_name = raw_session.peer_id().to_string();
         shared.push_log(format!("Incoming QUIC TLS 1.3 session from '{peer_name}'"));
+        wake_ui();
 
         let (remote, mut channels) =
             match RemoteSession::accept_host(raw_session, &params.secret, PermissionBits::ALL).await
@@ -544,6 +713,7 @@ async fn run_host(
                 Ok(pair) => pair,
                 Err(err) => {
                     shared.push_log(format!("[AUTH REJECT] {err}"));
+                    wake_ui();
                     continue;
                 }
             };
@@ -554,6 +724,7 @@ async fn run_host(
             "Hosting remote session for '{}'",
             remote.remote_client_name().unwrap_or(&peer_name)
         ));
+        wake_ui();
 
         let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
         let keyframe_req = Arc::new(AtomicBool::new(true));
@@ -566,73 +737,183 @@ async fn run_host(
             params.encoder_pref,
         )));
 
-        // 1. Real DXGI/GDI screen capture + Hardware H.264 / Adaptive JPEG encoder thread
+        // Dedicated async video stream writer with bounded queue (eliminates UDP datagram burst loss!)
+        let (vtx, mut vrx) = mpsc::channel::<OutboundVideoPacket>(4);
+        let stream_remote = Arc::clone(&remote);
+        let stream_kf = Arc::clone(&keyframe_req);
+        let mut stream_stop = sess_stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stream_stop.changed() => {
+                        if *stream_stop.borrow() { break; }
+                    }
+                    pkt = vrx.recv() => {
+                        let Some(pkt) = pkt else { break; };
+                        let send_res = tokio::time::timeout(
+                            Duration::from_millis(600),
+                            stream_remote.send_video_frame_stream(
+                                pkt.frame_id,
+                                pkt.pts_us,
+                                pkt.codec,
+                                pkt.is_keyframe,
+                                &pkt.data,
+                            ),
+                        )
+                        .await;
+                        match send_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                warn!(%err, "host video stream write failed");
+                                break;
+                            }
+                            Err(_) => {
+                                // Stall detected: reset stream and jump to a fresh IDR keyframe.
+                                warn!("host video stream write stalled >600ms; resetting GOP stream");
+                                stream_remote.reset_video_stream().await;
+                                stream_kf.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 1. Real DXGI/GDI screen capture (fused BGRA+downscale, static-screen skip) + HW H.264 / JPEG thread
         let vid_remote = Arc::clone(&remote);
         let vid_shared = Arc::clone(&shared);
+        let vid_wake = Arc::clone(&wake_ui);
         let vid_stop = sess_stop_rx.clone();
         let vid_kf = Arc::clone(&keyframe_req);
         let vid_prof = Arc::clone(&profile);
         std::thread::spawn(move || {
+            let _timer = HighResTimerGuard::new();
             let mut capturer = match ScreenCapturer::new(0) {
                 Ok(c) => c,
                 Err(err) => {
                     vid_shared.push_log(format!("[Capture Error] {err}"));
+                    vid_wake();
                     return;
                 }
             };
             vid_shared.push_log(format!("[Capture] backend: {}", capturer.backend_name()));
-            let (mut max_w, mut max_h, mut fps, mut kbps, mut cur_pref) = *vid_prof.lock();
-            let mut encoder = AutoVideoEncoder::new(cur_pref, kbps, fps);
+            let (mut max_w, mut max_h, mut fps, mut target_kbps, mut cur_pref) = *vid_prof.lock();
+            let mut cur_abr_kbps = target_kbps;
+            let mut encoder = AutoVideoEncoder::new(cur_pref, cur_abr_kbps, fps);
             let mut frame_id = 1u32;
             let mut sent_frames = 0u32;
+            let mut skipped_static = 0u32;
             let mut sent_bytes = 0usize;
             let mut stat_ts = Instant::now();
+            let mut last_sent_ts = Instant::now() - Duration::from_secs(10);
+            let mut last_lost_pkts = vid_remote.quic_stats().path.lost_packets;
+            let mut last_logged_codec = String::new();
+            let mut bgra_buf: Vec<u8> = Vec::with_capacity((max_w * max_h * 4) as usize);
+            let mut last_dims: Option<(u32, u32)> = None;
             let start_ts = Instant::now();
 
             while !*vid_stop.borrow() {
                 let tick_start = Instant::now();
                 let cur_prof = *vid_prof.lock();
-                if cur_prof != (max_w, max_h, fps, kbps, cur_pref) {
+                if cur_prof != (max_w, max_h, fps, target_kbps, cur_pref) {
                     let pref_changed = cur_prof.4 != cur_pref;
-                    (max_w, max_h, fps, kbps, cur_pref) = cur_prof;
+                    (max_w, max_h, fps, target_kbps, cur_pref) = cur_prof;
+                    cur_abr_kbps = target_kbps;
                     if pref_changed {
-                        encoder = AutoVideoEncoder::new(cur_pref, kbps, fps);
+                        encoder = AutoVideoEncoder::new(cur_pref, cur_abr_kbps, fps);
                     } else {
-                        encoder.set_profile(kbps, fps);
+                        encoder.set_profile(cur_abr_kbps, fps);
                     }
                 }
-                if vid_kf.swap(false, Ordering::Relaxed) {
+                let force_kf = vid_kf.swap(false, Ordering::Relaxed);
+                if force_kf {
                     encoder.request_keyframe();
                 }
 
-                if let Ok(Some(raw_frame)) = capturer.capture_frame() {
-                    let scaled = raw_frame.downscale_if_needed(max_w, max_h);
-                    match encoder.encode(&scaled) {
-                        Ok(Some(pkt)) => {
-                            let pts_us = start_ts.elapsed().as_micros() as u64;
-                            sent_bytes += pkt.data.len();
-                            if vid_remote
-                                .send_video_frame(
+                // Backpressure: if the async video stream queue is completely full, skip capturing a new
+                // frame instead of burning CPU encoding frames that would only sit in bufferbloat.
+                if vtx.capacity() == 0 {
+                    std::thread::sleep(Duration::from_millis(4));
+                    continue;
+                }
+
+                let captured_dims = match capturer.capture_frame_bgra_scaled(max_w, max_h, &mut bgra_buf)
+                {
+                    Ok(Some(dims)) => {
+                        last_dims = Some(dims);
+                        Some(dims)
+                    }
+                    Ok(None) => {
+                        // Desktop pixels unchanged! Skip re-encoding unless a keyframe was requested
+                        // or >2s passed since the last refresh frame.
+                        if (force_kf || last_sent_ts.elapsed() >= Duration::from_secs(2))
+                            && last_dims.is_some()
+                            && !bgra_buf.is_empty()
+                        {
+                            last_dims
+                        } else {
+                            skipped_static += 1;
+                            None
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, "host screen capture error");
+                        None
+                    }
+                };
+
+                if let Some((w, h)) = captured_dims {
+                    match encoder.encode_bgra_packets(w, h, &bgra_buf) {
+                        Ok(pkts) => {
+                            let active_name = encoder.active_codec_name();
+                            if active_name != last_logged_codec {
+                                last_logged_codec = active_name.to_string();
+                                if let Some(hw_err) = encoder.last_hw_error() {
+                                    vid_shared.push_log(format!(
+                                        "[Encoder] {active_name} (HW fallback reason: {hw_err})"
+                                    ));
+                                } else {
+                                    vid_shared.push_log(format!(
+                                        "[Encoder] {active_name} ({w}x{h} @ {fps}fps {cur_abr_kbps}kbps)"
+                                    ));
+                                }
+                            }
+                            let mut closed = false;
+                            for pkt in pkts {
+                                let pts_us = start_ts.elapsed().as_micros() as u64;
+                                sent_bytes += pkt.data.len();
+                                let out = OutboundVideoPacket {
                                     frame_id,
                                     pts_us,
-                                    pkt.codec,
-                                    pkt.is_keyframe,
-                                    &pkt.data,
-                                )
-                                .is_err()
-                            {
+                                    codec: pkt.codec,
+                                    is_keyframe: pkt.is_keyframe,
+                                    data: pkt.data,
+                                };
+                                match vtx.try_send(out) {
+                                    Ok(()) => {
+                                        frame_id = frame_id.wrapping_add(1);
+                                        sent_frames += 1;
+                                        last_sent_ts = Instant::now();
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        if pkt.codec == VideoCodec::H264 {
+                                            // Keep H.264 reference chain intact by asking for a fresh IDR next tick.
+                                            encoder.request_keyframe();
+                                        }
+                                        break;
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if closed {
                                 break;
                             }
-                            frame_id = frame_id.wrapping_add(1);
-                            sent_frames += 1;
-                            *vid_shared.codec_summary.lock() = format!(
-                                "{} ({}x{})",
-                                encoder.active_codec_name(),
-                                scaled.width,
-                                scaled.height
-                            );
+                            *vid_shared.codec_summary.lock() =
+                                format!("{} ({}x{})", active_name, w, h);
                         }
-                        Ok(None) => {}
                         Err(err) => {
                             warn!(%err, "host video encode error");
                         }
@@ -643,16 +924,34 @@ async fn run_host(
                     let secs = stat_ts.elapsed().as_secs_f32();
                     *vid_shared.fps.lock() = sent_frames as f32 / secs;
                     *vid_shared.mbps.lock() = (sent_bytes as f32 * 8.0) / (secs * 1_000_000.0);
+
+                    // Lightweight AIMD adaptive bitrate based on QUIC packet loss telemetry
+                    let qstats = vid_remote.quic_stats();
+                    let delta_lost = qstats.path.lost_packets.saturating_sub(last_lost_pkts);
+                    last_lost_pkts = qstats.path.lost_packets;
+                    if delta_lost > 12 {
+                        let lowered = ((cur_abr_kbps as f32) * 0.85) as u32;
+                        cur_abr_kbps = lowered.max(500);
+                        encoder.set_bitrate(cur_abr_kbps);
+                    } else if delta_lost == 0 && cur_abr_kbps < target_kbps {
+                        let raised = ((cur_abr_kbps as f32) * 1.10).ceil() as u32;
+                        cur_abr_kbps = raised.min(target_kbps);
+                        encoder.set_bitrate(cur_abr_kbps);
+                    }
+
                     sent_frames = 0;
+                    skipped_static = 0;
                     sent_bytes = 0;
                     stat_ts = Instant::now();
+                    vid_wake();
                 }
 
-                let frame_dur = Duration::from_millis((1000 / (fps.max(1) as u64)).max(16));
+                let frame_dur = Duration::from_micros(1_000_000 / (fps.max(1) as u64));
                 if let Some(rem) = frame_dur.checked_sub(tick_start.elapsed()) {
                     std::thread::sleep(rem);
                 }
             }
+            let _ = skipped_static;
             info!("host screen capture thread stopped");
         });
 
@@ -661,6 +960,7 @@ async fn run_host(
         let aud_stop = sess_stop_rx.clone();
         let aud_on = Arc::clone(&audio_on);
         std::thread::spawn(move || {
+            let _timer = HighResTimerGuard::new();
             let Ok(mut cap) = AudioCapturer::new() else {
                 return;
             };
@@ -783,6 +1083,7 @@ async fn run_host(
                             format!("{} ({:?})", p.priority.short_code(), p.route);
                         *shared.rtt_ms.lock() = p.rtt_ms;
                     }
+                    wake_ui();
                 }
                 ctrl = channels.control_rx.recv() => {
                     match ctrl {
@@ -799,6 +1100,7 @@ async fn run_host(
                                 "[Profile] updated to {}x{} @ {}fps {}kbps ({codec:?})",
                                 width, height, fps, bitrate_kbps
                             ));
+                            wake_ui();
                         }
                         Some(AuthControlMsg::SetAudioEnabled { enabled }) => {
                             audio_on.store(enabled, Ordering::Relaxed);
@@ -821,6 +1123,7 @@ async fn run_host(
             "Client disconnected — Host '{}' waiting for next session...",
             node.peer_id()
         ));
+        wake_ui();
     }
 
     node.shutdown();

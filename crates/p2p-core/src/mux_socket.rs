@@ -40,6 +40,8 @@ pub struct MuxSocket {
     v4_local: SocketAddr,
     v6_local: Option<SocketAddr>,
     virtual_local: SocketAddr,
+    v4_transport: Arc<dyn UdpTransport>,
+    v6_transport: Option<Arc<dyn UdpTransport>>,
     v4_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     v6_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     inbound_quic: Mutex<InboundQuicQueue>,
@@ -84,10 +86,12 @@ impl MuxSocket {
             v4_local,
             v6_local,
             virtual_local,
+            v4_transport: Arc::clone(&v4),
+            v6_transport: v6.as_ref().map(Arc::clone),
             v4_tx,
             v6_tx,
             inbound_quic: Mutex::new(InboundQuicQueue {
-                packets: VecDeque::with_capacity(256),
+                packets: VecDeque::with_capacity(512),
                 waker: None,
             }),
             pending_probes: Mutex::new(HashMap::new()),
@@ -194,14 +198,66 @@ impl MuxSocket {
         &self.path_manager
     }
 
+    /// Zero-allocation fast path: attempts synchronous non-blocking OS UDP send first,
+    /// falling back to the async send pump on `WouldBlock` or simulated transports.
+    pub fn send_udp_raw_slice(&self, dst: SocketAddr, data: &[u8]) -> bool {
+        match dst {
+            SocketAddr::V4(_) => {
+                if let Some(res) = self.v4_transport.try_send_to(data, dst) {
+                    match res {
+                        Ok(_) => return true,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) => return false,
+                    }
+                }
+                self.v4_tx.try_send((dst, data.to_vec())).is_ok()
+            }
+            SocketAddr::V6(_) => {
+                if let Some(ref t) = self.v6_transport {
+                    if let Some(res) = t.try_send_to(data, dst) {
+                        match res {
+                            Ok(_) => return true,
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(_) => return false,
+                        }
+                    }
+                }
+                match &self.v6_tx {
+                    Some(tx) => tx.try_send((dst, data.to_vec())).is_ok(),
+                    None => false,
+                }
+            }
+        }
+    }
+
     /// Sends a raw UDP datagram over the IPv4 or IPv6 socket matching `dst`'s address family.
     pub fn send_udp_raw(&self, dst: SocketAddr, data: Vec<u8>) -> bool {
         match dst {
-            SocketAddr::V4(_) => self.v4_tx.try_send((dst, data)).is_ok(),
-            SocketAddr::V6(_) => match &self.v6_tx {
-                Some(tx) => tx.try_send((dst, data)).is_ok(),
-                None => false,
-            },
+            SocketAddr::V4(_) => {
+                if let Some(res) = self.v4_transport.try_send_to(&data, dst) {
+                    match res {
+                        Ok(_) => return true,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) => return false,
+                    }
+                }
+                self.v4_tx.try_send((dst, data)).is_ok()
+            }
+            SocketAddr::V6(_) => {
+                if let Some(ref t) = self.v6_transport {
+                    if let Some(res) = t.try_send_to(&data, dst) {
+                        match res {
+                            Ok(_) => return true,
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(_) => return false,
+                        }
+                    }
+                }
+                match &self.v6_tx {
+                    Some(tx) => tx.try_send((dst, data)).is_ok(),
+                    None => false,
+                }
+            }
         }
     }
 
@@ -535,7 +591,31 @@ impl AsyncUdpSocket for MuxSocket {
             // No route ready yet — QUIC will naturally retransmit after pacing/PTO.
             return Ok(());
         };
-        let _ = self.send_via_route(sid, route, &relay, transmit.contents.to_vec());
+        match route {
+            PathRoute::DirectUdp { remote } => {
+                let _ = self.send_udp_raw_slice(remote, transmit.contents);
+            }
+            PathRoute::UdpRelay { relay_addr } => {
+                if let Some(relay) = relay {
+                    let hdr = RelayHeader {
+                        kind: RelayKind::Data,
+                        flags: 0,
+                        session_id: sid,
+                        role: relay.role,
+                        auth_tag: relay.auth_tag,
+                        expires_unix_sec: relay.expires_unix_sec,
+                    };
+                    let _ = self.send_udp_relay(relay_addr, &hdr, transmit.contents);
+                }
+            }
+            PathRoute::TcpTlsRelay => {
+                if let Some(relay) = relay {
+                    if let Some(ref tx) = relay.tcp_tx {
+                        let _ = tx.try_send(transmit.contents.to_vec());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

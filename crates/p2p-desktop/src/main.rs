@@ -12,13 +12,19 @@ use session_worker::{
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use video_renderer::{VideoViewportRect, WgpuVideoRenderer};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
+
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    Wake,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -70,22 +76,49 @@ struct DesktopApp {
     shared: Arc<SharedSessionState>,
     worker: Option<WorkerHandle>,
     gpu: Option<GpuState>,
+    proxy: EventLoopProxy<UserEvent>,
     cursor_phys: (f32, f32),
+    pending_mouse_move: Option<(u16, u16)>,
+    last_mouse_sent: Instant,
+    needs_redraw: bool,
+    next_hud_tick: Instant,
     input_seq: AtomicU32,
     hud_expanded: bool,
 }
 
 impl DesktopApp {
-    fn new(params: SessionParams, auto_start: bool) -> Self {
+    fn new(params: SessionParams, auto_start: bool, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let now = Instant::now();
         Self {
             params,
             auto_start,
             shared: Arc::new(SharedSessionState::default()),
             worker: None,
             gpu: None,
+            proxy,
             cursor_phys: (0.0, 0.0),
+            pending_mouse_move: None,
+            last_mouse_sent: now - Duration::from_secs(1),
+            needs_redraw: true,
+            next_hud_tick: now + Duration::from_millis(200),
             input_seq: AtomicU32::new(1),
             hud_expanded: true,
+        }
+    }
+
+    fn flush_pending_mouse(&mut self, force: bool) {
+        const MIN_MOUSE_INTERVAL: Duration = Duration::from_millis(8); // max ~125 Hz coalesced
+        if let Some((nx, ny)) = self.pending_mouse_move {
+            if force || self.last_mouse_sent.elapsed() >= MIN_MOUSE_INTERVAL {
+                if let Some(ref w) = self.worker {
+                    let _ = w.cmd_tx.send(UiToWorkerCmd::MouseMove {
+                        x_norm: nx,
+                        y_norm: ny,
+                    });
+                }
+                self.pending_mouse_move = None;
+                self.last_mouse_sent = Instant::now();
+            }
         }
     }
 
@@ -93,8 +126,13 @@ impl DesktopApp {
         if let Some(w) = self.worker.take() {
             w.stop();
         }
-        let handle = spawn_session_worker(self.params.clone(), Arc::clone(&self.shared));
+        let proxy = self.proxy.clone();
+        let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::Wake);
+        });
+        let handle = spawn_session_worker(self.params.clone(), Arc::clone(&self.shared), wake_ui);
         self.worker = Some(handle);
+        self.needs_redraw = true;
     }
 
     fn stop_session(&mut self) {
@@ -119,23 +157,9 @@ impl DesktopApp {
             return;
         };
 
-        // Upload newest decoded remote video frame directly to wgpu GPU texture
-        let gen = self.shared.frame_generation.load(Ordering::Acquire);
-        if gen != gpu.last_frame_gen {
-            if let Some(frame) = self.shared.latest_frame.lock().take() {
-                gpu.video_renderer.upload_frame(
-                    &gpu.device,
-                    &gpu.queue,
-                    frame.width,
-                    frame.height,
-                    &frame.rgba,
-                );
-                gpu.last_frame_gen = gen;
-            }
-        }
-
         let win_size = gpu.window.inner_size();
         if win_size.width == 0 || win_size.height == 0 {
+            // Window is minimized — never call queue.write_texture without queue.submit (prevents multi-GB staging leak!).
             return;
         }
         let scale_factor = gpu.window.scale_factor() as f32;
@@ -164,6 +188,7 @@ impl DesktopApp {
         let rtt_ms = *self.shared.rtt_ms.lock();
         let fps = *self.shared.fps.lock();
         let mbps = *self.shared.mbps.lock();
+        let dropped = self.shared.dropped_frames.load(Ordering::Relaxed);
 
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
             if connected && self.params.mode == AppMode::Client {
@@ -192,7 +217,11 @@ impl DesktopApp {
                                     None => "RTT: --".into(),
                                 });
                                 ui.separator();
-                                ui.label(format!("{fps:.1} FPS | {mbps:.2} Mbps | {codec_str}"));
+                                if dropped > 0 {
+                                    ui.label(format!("{fps:.1} FPS | {mbps:.2} Mbps | {codec_str} | drop={dropped}"));
+                                } else {
+                                    ui.label(format!("{fps:.1} FPS | {mbps:.2} Mbps | {codec_str}"));
+                                }
                                 ui.separator();
                                 if ui.button("Keyframe").clicked() {
                                     req_kf = true;
@@ -441,6 +470,36 @@ impl DesktopApp {
             }
             Err(_) => return,
         };
+
+        // Upload newest decoded remote video frame ONLY after acquiring a valid swapchain texture
+        // so every queue.write_texture is immediately paired with queue.submit (zero staging memory leak!).
+        let gen = self.shared.frame_generation.load(Ordering::Acquire);
+        if gen != gpu.last_frame_gen {
+            if let Some(decoded) = self.shared.latest_frame.lock().take() {
+                gpu.video_renderer.upload_frame(
+                    &gpu.device,
+                    &gpu.queue,
+                    decoded.width,
+                    decoded.height,
+                    &decoded.rgba,
+                );
+                gpu.last_frame_gen = gen;
+                let top_inset_px = if self.shared.connected.load(Ordering::Relaxed)
+                    && self.params.mode == AppMode::Client
+                {
+                    32.0 * scale_factor
+                } else {
+                    0.0
+                };
+                gpu.last_viewport = gpu.video_renderer.compute_viewport(
+                    &gpu.queue,
+                    win_size.width,
+                    win_size.height,
+                    top_inset_px,
+                );
+            }
+        }
+
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -533,7 +592,11 @@ impl DesktopApp {
     }
 }
 
-impl ApplicationHandler for DesktopApp {
+impl ApplicationHandler<UserEvent> for DesktopApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
+        self.needs_redraw = true;
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
@@ -648,20 +711,22 @@ impl ApplicationHandler for DesktopApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_phys = (position.x as f32, position.y as f32);
                 if !egui_consumed && self.is_controlling_remote() {
-                    if let (Some(gpu), Some(w)) = (&self.gpu, &self.worker) {
+                    if let Some(gpu) = &self.gpu {
                         if let Some((nx, ny)) =
                             gpu.last_viewport.map_to_normalized(self.cursor_phys.0, self.cursor_phys.1)
                         {
-                            let _ = w.cmd_tx.send(UiToWorkerCmd::MouseMove {
-                                x_norm: nx,
-                                y_norm: ny,
-                            });
+                            self.pending_mouse_move = Some((nx, ny));
+                            self.flush_pending_mouse(false);
                         }
                     }
+                } else {
+                    self.needs_redraw = true;
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                self.needs_redraw = true;
                 if !egui_consumed && self.is_controlling_remote() {
+                    self.flush_pending_mouse(true);
                     let mapped = match button {
                         WinitMouseButton::Left => Some(MouseButton::Left),
                         WinitMouseButton::Right => Some(MouseButton::Right),
@@ -733,16 +798,30 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.needs_redraw = false;
+                self.next_hud_tick = Instant::now() + Duration::from_millis(200);
                 self.render_frame();
             }
-            _ => {}
+            _ => {
+                self.needs_redraw = true;
+            }
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = &self.gpu {
-            gpu.window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.flush_pending_mouse(false);
+        let now = Instant::now();
+        if self.needs_redraw || now >= self.next_hud_tick {
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
         }
+        let next_wake = if self.pending_mouse_move.is_some() {
+            now + Duration::from_millis(8)
+        } else {
+            self.next_hud_tick
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
 }
 
@@ -783,9 +862,9 @@ fn main() -> anyhow::Result<()> {
         params.download_dir = dir;
     }
 
-    let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = DesktopApp::new(params, args.auto_start);
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let mut app = DesktopApp::new(params, args.auto_start, proxy);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

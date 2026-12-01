@@ -12,6 +12,6 @@ pub use path_manager::{PathEvent, PathRoute, PathSnapshot, PathState};
 pub use remote_session::{
     FileTransferSummary, IncomingFileTransfer, MouseMoveEvent, NetProbeResult,
     ReassembledVideoFrame, ReceivedAudioFrame, ReceivedFileBytes, RemoteChannels, RemoteSession,
-    VideoFrameAssembler,
+    VideoFrameAssembler, VideoRxStatsSnapshot,
 };
 pub use transport::{RealUdpTransport, UdpTransport};

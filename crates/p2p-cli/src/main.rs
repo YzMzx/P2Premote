@@ -3,8 +3,8 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use p2p_core::{NodeConfig, P2pNode, PathEvent, RemoteSession};
 use p2p_media::{
-    AudioCapturer, AutoVideoEncoder, ScreenCapturer, SystemClipboard, SystemInputInjector,
-    VideoEncoderPreference,
+    AudioCapturer, AutoVideoEncoder, HighResTimerGuard, ScreenCapturer, SystemClipboard,
+    SystemInputInjector, VideoEncoderPreference,
 };
 use p2p_proto::app::{
     AudioCodec, AuthControlMsg, ClipboardMime, ClipboardSyncMsg, MouseButton, MouseMoveMode,
@@ -183,12 +183,35 @@ async fn main() -> Result<()> {
                             VideoEncoderPreference::Auto,
                         )));
 
-                        // Video capture + encode loop
-                        let vid_remote = std::sync::Arc::clone(&remote);
+                        // Video capture + encode loop (fused BGRA downscale + reliable per-GOP VideoStream)
+                        let (vtx, mut vrx) = tokio::sync::mpsc::channel::<(u32, u64, VideoCodec, bool, Bytes)>(4);
+                        let stream_remote = std::sync::Arc::clone(&remote);
+                        let mut stream_stop = stop_rx.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    _ = stream_stop.changed() => {
+                                        if *stream_stop.borrow() { break; }
+                                    }
+                                    item = vrx.recv() => {
+                                        let Some((fid, pts, codec, kf, data)) = item else { break; };
+                                        if stream_remote
+                                            .send_video_frame_stream(fid, pts, codec, kf, &data)
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
                         let vid_stop = stop_rx.clone();
                         let vid_kf = std::sync::Arc::clone(&keyframe_req);
                         let vid_prof = std::sync::Arc::clone(&profile);
                         std::thread::spawn(move || {
+                            let _timer = HighResTimerGuard::new();
                             let Ok(mut cap) = ScreenCapturer::new(0) else {
                                 eprintln!("  [REAL HOST] ScreenCapturer init failed");
                                 return;
@@ -197,6 +220,9 @@ async fn main() -> Result<()> {
                             let (mut mw, mut mh, mut fps, mut kbps, mut pref) = *vid_prof.lock();
                             let mut enc = AutoVideoEncoder::new(pref, kbps, fps);
                             let mut fid = 1u32;
+                            let mut bgra = Vec::new();
+                            let mut last_dims: Option<(u32, u32)> = None;
+                            let mut last_sent = Instant::now() - Duration::from_secs(10);
                             let start = Instant::now();
                             while !*vid_stop.borrow() {
                                 let t0 = Instant::now();
@@ -210,28 +236,61 @@ async fn main() -> Result<()> {
                                         enc.set_profile(kbps, fps);
                                     }
                                 }
-                                if vid_kf.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                let force_kf = vid_kf.swap(false, std::sync::atomic::Ordering::Relaxed);
+                                if force_kf {
                                     enc.request_keyframe();
                                 }
-                                if let Ok(Some(f)) = cap.capture_frame() {
-                                    let scaled = f.downscale_if_needed(mw, mh);
-                                    if let Ok(Some(pkt)) = enc.encode(&scaled) {
-                                        if vid_remote
-                                            .send_video_frame(
+                                if vtx.capacity() == 0 {
+                                    std::thread::sleep(Duration::from_millis(4));
+                                    continue;
+                                }
+                                let dims = match cap.capture_frame_bgra_scaled(mw, mh, &mut bgra) {
+                                    Ok(Some(d)) => {
+                                        last_dims = Some(d);
+                                        Some(d)
+                                    }
+                                    Ok(None)
+                                        if (force_kf || last_sent.elapsed() >= Duration::from_secs(2))
+                                            && last_dims.is_some()
+                                            && !bgra.is_empty() =>
+                                    {
+                                        last_dims
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((w, h)) = dims {
+                                    if let Ok(pkts) = enc.encode_bgra_packets(w, h, &bgra) {
+                                        let mut closed = false;
+                                        for pkt in pkts {
+                                            match vtx.try_send((
                                                 fid,
                                                 start.elapsed().as_micros() as u64,
                                                 pkt.codec,
                                                 pkt.is_keyframe,
-                                                &pkt.data,
-                                            )
-                                            .is_err()
-                                        {
+                                                pkt.data,
+                                            )) {
+                                                Ok(()) => {
+                                                    fid = fid.wrapping_add(1);
+                                                    last_sent = Instant::now();
+                                                }
+                                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                                    if pkt.codec == VideoCodec::H264 {
+                                                        enc.request_keyframe();
+                                                    }
+                                                    break;
+                                                }
+                                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                                    closed = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if closed {
                                             break;
                                         }
-                                        fid = fid.wrapping_add(1);
                                     }
                                 }
-                                let dur = Duration::from_millis((1000 / (fps.max(1) as u64)).max(16));
+                                let dur = Duration::from_micros(1_000_000 / (fps.max(1) as u64));
                                 if let Some(rem) = dur.checked_sub(t0.elapsed()) {
                                     std::thread::sleep(rem);
                                 }

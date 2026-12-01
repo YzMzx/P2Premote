@@ -4,11 +4,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use p2p_proto::app::{
     compute_auth_response_hmac, fragment_video_frame, read_auth_control_msg, read_clipboard_msg,
-    read_file_frame, read_reliable_input, read_stream_kind, verify_auth_response_hmac,
-    write_auth_control_msg, write_clipboard_msg, write_file_frame, write_reliable_input,
-    write_stream_kind, AppDatagram, AudioCodec, AuthControlMsg, ClipboardSyncMsg,
-    FileTransferFrame, MouseMoveMode, PermissionBits, ReliableInputEvent, StreamKind, VideoCodec,
-    DEFAULT_VIDEO_CHUNK_PAYLOAD, MAX_FILE_CHUNK_BYTES, VIDEO_FLAG_KEYFRAME,
+    read_file_frame, read_reliable_input, read_stream_kind, read_video_stream_frame,
+    verify_auth_response_hmac, write_auth_control_msg, write_clipboard_msg, write_file_frame,
+    write_reliable_input, write_stream_kind, write_video_stream_frame, AppDatagram, AudioCodec,
+    AuthControlMsg, ClipboardSyncMsg, FileTransferFrame, MouseMoveMode, PermissionBits,
+    ReliableInputEvent, StreamKind, VideoCodec, DEFAULT_VIDEO_CHUNK_PAYLOAD, MAX_FILE_CHUNK_BYTES,
+    VIDEO_FLAG_KEYFRAME,
 };
 use p2p_proto::crypto::SessionId;
 use parking_lot::Mutex;
@@ -24,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tracing::{debug, warn};
 
-/// Reassembled screen video frame reconstructed from QUIC Datagram chunks.
+/// Reassembled screen video frame reconstructed from QUIC Datagram chunks or `StreamKind::VideoStream`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReassembledVideoFrame {
     pub frame_id: u32,
@@ -33,6 +34,34 @@ pub struct ReassembledVideoFrame {
     pub is_keyframe: bool,
     pub payload: Bytes,
     pub chunk_count: u16,
+}
+
+/// Live video receive counters for diagnostics (distinguishes stream vs datagram delivery & incomplete drops).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoRxStatsSnapshot {
+    pub frames_completed: u64,
+    pub frames_dropped_incomplete: u64,
+    pub stream_frames_received: u64,
+    pub datagram_frames_received: u64,
+}
+
+#[derive(Default)]
+struct VideoRxCounters {
+    frames_completed: AtomicU64,
+    frames_dropped_incomplete: AtomicU64,
+    stream_frames_received: AtomicU64,
+    datagram_frames_received: AtomicU64,
+}
+
+impl VideoRxCounters {
+    fn snapshot(&self) -> VideoRxStatsSnapshot {
+        VideoRxStatsSnapshot {
+            frames_completed: self.frames_completed.load(Ordering::Relaxed),
+            frames_dropped_incomplete: self.frames_dropped_incomplete.load(Ordering::Relaxed),
+            stream_frames_received: self.stream_frames_received.load(Ordering::Relaxed),
+            datagram_frames_received: self.datagram_frames_received.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Real-time audio packet received over QUIC Datagram.
@@ -362,31 +391,54 @@ impl VideoFrameAssembler {
         chunk_count: u16,
         payload: Bytes,
     ) -> Option<ReassembledVideoFrame> {
+        self.push_chunk_with_drops(frame_id, pts_us, codec, flags, chunk_idx, chunk_count, payload)
+            .0
+    }
+
+    /// Pushes one chunk and returns `(completed_frame, dropped_incomplete_frame_count)`.
+    pub fn push_chunk_with_drops(
+        &mut self,
+        frame_id: u32,
+        pts_us: u64,
+        codec: VideoCodec,
+        flags: u8,
+        chunk_idx: u16,
+        chunk_count: u16,
+        payload: Bytes,
+    ) -> (Option<ReassembledVideoFrame>, u64) {
         if chunk_count == 0 || chunk_idx >= chunk_count {
-            return None;
+            return (None, 0);
         }
         // Discard frames older than the latest already completed frame (avoid jitter/backtracking).
         if let Some(last) = self.last_completed_frame {
             if frame_id <= last {
-                return None;
+                return (None, 0);
             }
         }
 
+        let mut dropped = 0u64;
         let now = Instant::now();
+        let before_age = self.in_flight.len();
         self.in_flight
             .retain(|_, f| now.duration_since(f.created_at) <= self.max_age);
+        dropped += before_age.saturating_sub(self.in_flight.len()) as u64;
 
         if chunk_count == 1 {
             self.last_completed_frame = Some(frame_id);
+            let before = self.in_flight.len();
             self.in_flight.retain(|&id, _| id > frame_id);
-            return Some(ReassembledVideoFrame {
-                frame_id,
-                pts_us,
-                codec,
-                is_keyframe: (flags & VIDEO_FLAG_KEYFRAME) != 0,
-                payload,
-                chunk_count: 1,
-            });
+            dropped += before.saturating_sub(self.in_flight.len()) as u64;
+            return (
+                Some(ReassembledVideoFrame {
+                    frame_id,
+                    pts_us,
+                    codec,
+                    is_keyframe: (flags & VIDEO_FLAG_KEYFRAME) != 0,
+                    payload,
+                    chunk_count: 1,
+                }),
+                dropped,
+            );
         }
 
         let entry = self.in_flight.entry(frame_id).or_insert_with(|| PartialFrame {
@@ -400,7 +452,7 @@ impl VideoFrameAssembler {
         });
 
         if entry.chunk_count != chunk_count {
-            return None;
+            return (None, dropped);
         }
         let idx = chunk_idx as usize;
         if entry.chunks[idx].is_none() {
@@ -411,7 +463,9 @@ impl VideoFrameAssembler {
         if entry.received == entry.chunk_count as usize {
             let done = self.in_flight.remove(&frame_id).unwrap();
             self.last_completed_frame = Some(frame_id);
+            let before = self.in_flight.len();
             self.in_flight.retain(|&id, _| id > frame_id);
+            dropped += before.saturating_sub(self.in_flight.len()) as u64;
             let total_len: usize = done
                 .chunks
                 .iter()
@@ -421,24 +475,28 @@ impl VideoFrameAssembler {
             for chunk in done.chunks.into_iter().flatten() {
                 merged.extend_from_slice(&chunk);
             }
-            return Some(ReassembledVideoFrame {
-                frame_id,
-                pts_us: done.pts_us,
-                codec: done.codec,
-                is_keyframe: (done.flags & VIDEO_FLAG_KEYFRAME) != 0,
-                payload: Bytes::from(merged),
-                chunk_count: done.chunk_count,
-            });
+            return (
+                Some(ReassembledVideoFrame {
+                    frame_id,
+                    pts_us: done.pts_us,
+                    codec: done.codec,
+                    is_keyframe: (done.flags & VIDEO_FLAG_KEYFRAME) != 0,
+                    payload: Bytes::from(merged),
+                    chunk_count: done.chunk_count,
+                }),
+                dropped,
+            );
         }
 
         while self.in_flight.len() > self.max_in_flight {
             if let Some((&oldest, _)) = self.in_flight.iter().next() {
                 self.in_flight.remove(&oldest);
+                dropped += 1;
             } else {
                 break;
             }
         }
-        None
+        (None, dropped)
     }
 }
 
@@ -467,9 +525,11 @@ pub struct RemoteSession {
     granted_permissions: PermissionBits,
     remote_client_name: Option<String>,
     control_tx: Arc<AsyncMutex<SendStream>>,
+    video_stream_tx: Arc<AsyncMutex<Option<SendStream>>>,
     input_tx: Arc<AsyncMutex<Option<SendStream>>>,
     clipboard_tx: Arc<AsyncMutex<Option<SendStream>>>,
     pending_net_probes: Arc<Mutex<HashMap<u32, oneshot::Sender<(Instant, u64)>>>>,
+    video_rx_counters: Arc<VideoRxCounters>,
     next_probe_id: AtomicU32,
     next_transfer_id: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
@@ -641,6 +701,8 @@ impl RemoteSession {
         let (clipboard_tx_ch, clipboard_rx) = mpsc::channel(32);
         let (file_tx_ch, incoming_files_rx) = mpsc::channel(16);
 
+        let control_tx_shared = Arc::new(AsyncMutex::new(ctrl_send));
+        let video_rx_counters = Arc::new(VideoRxCounters::default());
         let pending_net_probes: Arc<Mutex<HashMap<u32, oneshot::Sender<(Instant, u64)>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -676,11 +738,15 @@ impl RemoteSession {
         {
             let sess = Arc::clone(&inner);
             let probes = Arc::clone(&pending_net_probes);
+            let video_tx_dg = video_tx.clone();
+            let vid_counters_dg = Arc::clone(&video_rx_counters);
+            let ctrl_pli = Arc::clone(&control_tx_shared);
             let mut shut = shutdown_rx.clone();
             let perms = granted_permissions;
             tokio::spawn(async move {
                 let mut assembler = VideoFrameAssembler::default();
                 let mut last_mouse_seq: Option<u32> = None;
+                let mut last_pli_sent: Option<Instant> = None;
 
                 loop {
                     tokio::select! {
@@ -707,7 +773,7 @@ impl RemoteSession {
                                         debug!("dropped VideoChunk datagram: missing VIEW_SCREEN permission");
                                         continue;
                                     }
-                                    if let Some(frame) = assembler.push_chunk(
+                                    let (completed, dropped) = assembler.push_chunk_with_drops(
                                         frame_id,
                                         pts_us,
                                         codec,
@@ -715,8 +781,38 @@ impl RemoteSession {
                                         chunk_idx,
                                         chunk_count,
                                         payload,
-                                    ) {
-                                        let _ = video_tx.try_send(frame);
+                                    );
+                                    if dropped > 0 {
+                                        vid_counters_dg
+                                            .frames_dropped_incomplete
+                                            .fetch_add(dropped, Ordering::Relaxed);
+                                        // Automatic PLI (RequestKeyframe) for inter-frame codecs when a datagram frame is lost.
+                                        if codec == VideoCodec::H264 {
+                                            let should_pli = last_pli_sent
+                                                .map(|t| t.elapsed() >= Duration::from_millis(500))
+                                                .unwrap_or(true);
+                                            if should_pli {
+                                                last_pli_sent = Some(Instant::now());
+                                                let c = Arc::clone(&ctrl_pli);
+                                                tokio::spawn(async move {
+                                                    let mut g = c.lock().await;
+                                                    let _ = write_auth_control_msg(
+                                                        &mut *g,
+                                                        &AuthControlMsg::RequestKeyframe,
+                                                    )
+                                                    .await;
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if let Some(frame) = completed {
+                                        vid_counters_dg
+                                            .frames_completed
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        vid_counters_dg
+                                            .datagram_frames_received
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        let _ = video_tx_dg.try_send(frame);
                                     }
                                 }
                                 AppDatagram::AudioFrame {
@@ -796,9 +892,11 @@ impl RemoteSession {
             });
         }
 
-        // 3. QUIC Stream acceptor (InputReliable / ClipboardSync / FileTransfer)
+        // 3. QUIC Stream acceptor (InputReliable / ClipboardSync / FileTransfer / VideoStream)
         {
             let sess = Arc::clone(&inner);
+            let video_tx_stream = video_tx;
+            let vid_counters_stream = Arc::clone(&video_rx_counters);
             let mut shut = shutdown_rx;
             tokio::spawn(async move {
                 loop {
@@ -811,6 +909,8 @@ impl RemoteSession {
                             let input_ch = input_tx_ch.clone();
                             let clip_ch = clipboard_tx_ch.clone();
                             let file_ch = file_tx_ch.clone();
+                            let vid_ch = video_tx_stream.clone();
+                            let vid_cnt = Arc::clone(&vid_counters_stream);
                             let perms = granted_permissions;
 
                             tokio::spawn(async move {
@@ -889,6 +989,32 @@ impl RemoteSession {
                                             }
                                         }
                                     }
+                                    StreamKind::VideoStream => {
+                                        if !perms.contains(PermissionBits::VIEW_SCREEN) {
+                                            warn!("rejected VideoStream: missing VIEW_SCREEN permission");
+                                            let mut s = send;
+                                            let _ = s.reset(0x02u32.into());
+                                            let _ = recv.stop(0x02u32.into());
+                                            return;
+                                        }
+                                        while let Ok(vf) = read_video_stream_frame(&mut recv).await {
+                                            vid_cnt.frames_completed.fetch_add(1, Ordering::Relaxed);
+                                            vid_cnt
+                                                .stream_frames_received
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            let assembled = ReassembledVideoFrame {
+                                                frame_id: vf.frame_id,
+                                                pts_us: vf.pts_us,
+                                                codec: vf.codec,
+                                                is_keyframe: vf.is_keyframe,
+                                                payload: vf.payload,
+                                                chunk_count: 1,
+                                            };
+                                            if vid_ch.send(assembled).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
                                     StreamKind::AuthControl => {
                                         debug!("ignoring duplicate AuthControl stream");
                                     }
@@ -904,10 +1030,12 @@ impl RemoteSession {
             inner,
             granted_permissions,
             remote_client_name,
-            control_tx: Arc::new(AsyncMutex::new(ctrl_send)),
+            control_tx: control_tx_shared,
+            video_stream_tx: Arc::new(AsyncMutex::new(None)),
             input_tx: Arc::new(AsyncMutex::new(None)),
             clipboard_tx: Arc::new(AsyncMutex::new(None)),
             pending_net_probes,
+            video_rx_counters,
             next_probe_id: AtomicU32::new(1),
             next_transfer_id: AtomicU64::new(1),
             shutdown_tx,
@@ -962,6 +1090,14 @@ impl RemoteSession {
         self.inner.subscribe_path_events()
     }
 
+    pub fn quic_stats(&self) -> quinn::ConnectionStats {
+        self.inner.connection().stats()
+    }
+
+    pub fn video_rx_stats(&self) -> VideoRxStatsSnapshot {
+        self.video_rx_counters.snapshot()
+    }
+
     // -------------------------------------------------------------------------
     // QUIC Datagram Channels (低延迟、不可靠传输)
     // -------------------------------------------------------------------------
@@ -988,6 +1124,44 @@ impl RemoteSession {
             self.inner.send_datagram(chunk.encode())?;
         }
         Ok(count)
+    }
+
+    /// 1b. 屏幕视频（可靠有序 QUIC Stream，按 H.264 GOP 自动轮转流，彻底消除大帧 Datagram 丢包雪崩与 P 帧花屏）。
+    pub async fn send_video_frame_stream(
+        &self,
+        frame_id: u32,
+        pts_us: u64,
+        codec: VideoCodec,
+        is_keyframe: bool,
+        payload: &[u8],
+    ) -> Result<()> {
+        let mut guard = self.video_stream_tx.lock().await;
+        // Rotate to a fresh QUIC stream at every H.264 IDR boundary so an old GOP can never stall a new GOP.
+        if codec == VideoCodec::H264 && is_keyframe {
+            if let Some(mut old) = guard.take() {
+                let _ = old.finish();
+            }
+        }
+        if guard.is_none() {
+            let (mut send, _recv) = self.inner.open_bi().await?;
+            write_stream_kind(&mut send, StreamKind::VideoStream).await?;
+            *guard = Some(send);
+        }
+        let send = guard.as_mut().unwrap();
+        if let Err(err) =
+            write_video_stream_frame(send, frame_id, pts_us, codec, is_keyframe, payload).await
+        {
+            *guard = None;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Immediately resets the active video stream (used when skipping a stalled GOP under severe congestion).
+    pub async fn reset_video_stream(&self) {
+        if let Some(mut old) = self.video_stream_tx.lock().await.take() {
+            let _ = old.reset(0u32.into());
+        }
     }
 
     /// 2. 实时音频：通过 QUIC Datagram 低延迟发送音频帧。

@@ -124,7 +124,22 @@ async fn test_tls13_mtls_and_all_8_quic_channels_end_to_end() {
 
     // --- QUIC Datagram Channels ---
 
-    // 2. Screen Video (Host -> Client): 12 KiB keyframe split across multiple datagrams
+    // 2a. Screen Video over reliable per-GOP QUIC Stream (Host -> Client): 180 KiB IDR + P-frame
+    let big_idr: Vec<u8> = (0..180 * 1024).map(|i| ((i * 13) % 251) as u8).collect();
+    host.send_video_frame_stream(1, 16_666, VideoCodec::H264, true, &big_idr)
+        .await
+        .unwrap();
+    let rx_idr = tokio::time::timeout(Duration::from_secs(3), client_ch.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_idr.frame_id, 1);
+    assert_eq!(rx_idr.codec, VideoCodec::H264);
+    assert!(rx_idr.is_keyframe);
+    assert_eq!(rx_idr.payload.as_ref(), big_idr.as_slice());
+    assert_eq!(client.video_rx_stats().stream_frames_received, 1);
+
+    // 2b. Screen Video (Host -> Client): 12 KiB keyframe split across multiple datagrams
     let video_payload: Vec<u8> = (0..12_288).map(|i| (i % 251) as u8).collect();
     let sent_chunks = host
         .send_video_frame(10, 33_333, VideoCodec::H264, true, &video_payload)

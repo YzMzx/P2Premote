@@ -4,7 +4,7 @@ use p2p_proto::relay::RelayRole;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
@@ -81,10 +81,12 @@ pub struct PathEntry {
     pub route: PathRoute,
     pub state: PathState,
     pub rtt_ewma_ms: Option<f64>,
-    pub last_tx: Option<Instant>,
-    pub last_rx: Option<Instant>,
-    pub tx_packets: u64,
-    pub rx_packets: u64,
+    /// Elapsed ms since session `created_at` of last TX (`u64::MAX` = never).
+    pub last_tx_ms: AtomicU64,
+    /// Elapsed ms since session `created_at` of last RX (`u64::MAX` = never).
+    pub last_rx_ms: AtomicU64,
+    pub tx_packets: AtomicU64,
+    pub rx_packets: AtomicU64,
     /// Pending ping nonces -> send time (for exact RTT measurement).
     pub pending_pings: HashMap<u64, Instant>,
 }
@@ -97,10 +99,10 @@ impl PathEntry {
             route,
             state: PathState::Probing,
             rtt_ewma_ms: None,
-            last_tx: None,
-            last_rx: None,
-            tx_packets: 0,
-            rx_packets: 0,
+            last_tx_ms: AtomicU64::new(u64::MAX),
+            last_rx_ms: AtomicU64::new(u64::MAX),
+            tx_packets: AtomicU64::new(0),
+            rx_packets: AtomicU64::new(0),
             pending_pings: HashMap::new(),
         }
     }
@@ -112,8 +114,8 @@ impl PathEntry {
             route: self.route,
             state: self.state,
             rtt_ms: self.rtt_ewma_ms,
-            tx_packets: self.tx_packets,
-            rx_packets: self.rx_packets,
+            tx_packets: self.tx_packets.load(Ordering::Relaxed),
+            rx_packets: self.rx_packets.load(Ordering::Relaxed),
         }
     }
 
@@ -419,20 +421,28 @@ impl PathManager {
         Some((sid, vaddr))
     }
 
-    /// Resolve outbound QUIC send target from the peer's virtual address.
+    /// Resolve outbound QUIC send target from the peer's virtual address using a shared read lock.
+    /// Avoids cloning `RelayRuntime` on direct UDP (P0..P3) paths for minimal per-packet overhead.
     pub fn resolve_outbound(
         &self,
         virtual_addr: SocketAddr,
-    ) -> Option<(SessionId, PathRoute, RelayRuntime)> {
+    ) -> Option<(SessionId, PathRoute, Option<RelayRuntime>)> {
         let sid = *self.virtual_to_session.read().get(&virtual_addr)?;
-        let mut sessions = self.sessions.write();
-        let sess = sessions.get_mut(&sid)?;
+        let sessions = self.sessions.read();
+        let sess = sessions.get(&sid)?;
         let route = sess.outbound_route()?;
-        if let Some(p) = sess.paths.iter_mut().find(|p| p.route == route) {
-            p.tx_packets += 1;
-            p.last_tx = Some(Instant::now());
+        if let Some(p) = sess.paths.iter().find(|p| p.route == route) {
+            p.tx_packets.fetch_add(1, Ordering::Relaxed);
+            p.last_tx_ms.store(
+                sess.created_at.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
         }
-        Some((sid, route, sess.relay.clone()))
+        let relay = match route {
+            PathRoute::DirectUdp { .. } => None,
+            PathRoute::UdpRelay { .. } | PathRoute::TcpTlsRelay => Some(sess.relay.clone()),
+        };
+        Some((sid, route, relay))
     }
 
     pub fn mark_udp_relay_bound(&self, session_id: SessionId) {
@@ -503,10 +513,11 @@ impl PathManager {
     /// Record a sent PunchPing on a path so RTT can be computed when PunchPong returns.
     pub fn record_ping_sent(&self, session_id: SessionId, path_id: u32, nonce: u64) {
         if let Some(sess) = self.sessions.write().get_mut(&session_id) {
+            let now = Instant::now();
+            let now_ms = now.saturating_duration_since(sess.created_at).as_millis() as u64;
             if let Some(p) = sess.paths.iter_mut().find(|p| p.path_id == path_id) {
-                let now = Instant::now();
-                p.last_tx = Some(now);
-                p.tx_packets += 1;
+                p.last_tx_ms.store(now_ms, Ordering::Relaxed);
+                p.tx_packets.fetch_add(1, Ordering::Relaxed);
                 p.pending_pings.insert(nonce, now);
                 if p.pending_pings.len() > 32 {
                     p.pending_pings
@@ -544,11 +555,11 @@ impl PathManager {
             PathRoute::TcpTlsRelay => PathPriority::TcpTlsRelay,
         };
         let pid = sess.add_or_get_path(eff_prio, route);
-        let now = Instant::now();
+        let now_ms = sess.created_at.elapsed().as_millis() as u64;
         sess.last_rx_route = Some(route);
         if let Some(p) = sess.paths.iter_mut().find(|p| p.path_id == pid) {
-            p.last_rx = Some(now);
-            p.rx_packets += 1;
+            p.last_rx_ms.store(now_ms, Ordering::Relaxed);
+            p.rx_packets.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -577,12 +588,13 @@ impl PathManager {
             return;
         };
 
+        let now_ms = now.saturating_duration_since(sess.created_at).as_millis() as u64;
         let Some(p) = sess.paths.iter_mut().find(|p| p.path_id == pid) else {
             return;
         };
 
-        p.last_rx = Some(now);
-        p.rx_packets += 1;
+        p.last_rx_ms.store(now_ms, Ordering::Relaxed);
+        p.rx_packets.fetch_add(1, Ordering::Relaxed);
 
         let rtt_ms = p
             .pending_pings
@@ -624,17 +636,24 @@ impl PathManager {
         }
     }
 
-    /// Touch liveness when an actual QUIC packet arrives over a route.
+    /// Touch liveness when an actual QUIC packet arrives over a route (read-lock hot path).
     pub fn on_quic_rx(&self, session_id: SessionId, route: PathRoute) {
-        let mut sessions = self.sessions.write();
-        let Some(sess) = sessions.get_mut(&session_id) else {
-            return;
+        let needs_fallback_update = {
+            let sessions = self.sessions.read();
+            let Some(sess) = sessions.get(&session_id) else {
+                return;
+            };
+            let now_ms = sess.created_at.elapsed().as_millis() as u64;
+            if let Some(p) = sess.paths.iter().find(|p| p.route == route) {
+                p.last_rx_ms.store(now_ms, Ordering::Relaxed);
+                p.rx_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            sess.active_path_id.is_none() && sess.last_rx_route != Some(route)
         };
-        let now = Instant::now();
-        sess.last_rx_route = Some(route);
-        if let Some(p) = sess.paths.iter_mut().find(|p| p.route == route) {
-            p.last_rx = Some(now);
-            p.rx_packets += 1;
+        if needs_fallback_update {
+            if let Some(sess) = self.sessions.write().get_mut(&session_id) {
+                sess.last_rx_route = Some(route);
+            }
         }
     }
 
@@ -644,23 +663,23 @@ impl PathManager {
         let Some(sess) = sessions.get_mut(&session_id) else {
             return;
         };
-        let now = Instant::now();
+        let now_ms = sess.created_at.elapsed().as_millis() as u64;
+        let timeout_ms = self.path_timeout.as_millis() as u64;
         let mut degraded_any = false;
         let mut degraded_events = Vec::new();
 
         for p in &mut sess.paths {
             if p.is_healthy() {
-                if let Some(last_rx) = p.last_rx {
-                    if now.duration_since(last_rx) > self.path_timeout {
-                        p.state = PathState::Dead;
-                        degraded_any = true;
-                        degraded_events.push(PathEvent::Degraded {
-                            session_id,
-                            path_id: p.path_id,
-                            priority: p.priority,
-                            route: p.route,
-                        });
-                    }
+                let last_rx_ms = p.last_rx_ms.load(Ordering::Relaxed);
+                if last_rx_ms != u64::MAX && now_ms.saturating_sub(last_rx_ms) > timeout_ms {
+                    p.state = PathState::Dead;
+                    degraded_any = true;
+                    degraded_events.push(PathEvent::Degraded {
+                        session_id,
+                        path_id: p.path_id,
+                        priority: p.priority,
+                        route: p.route,
+                    });
                 }
             }
         }

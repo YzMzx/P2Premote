@@ -15,7 +15,8 @@ use p2p_proto::tls::{
 use p2p_proto::SAFE_QUIC_MTU;
 use parking_lot::RwLock;
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig, TransportConfig};
+use quinn::congestion::BbrConfig;
+use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, RecvStream, SendStream, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -142,13 +143,21 @@ impl P2pNode {
             vec![P2P_ALPN.to_vec()],
         )?;
 
+        let mut mtu_disc = MtuDiscoveryConfig::default();
+        // 1350 + 48B RelayHeader = 1398 <= MAX_DATAGRAM_PAYLOAD (1400), safe across all P0..P5 tiers.
+        mtu_disc.upper_bound(1350);
+
         let mut transport_cfg = TransportConfig::default();
         transport_cfg
+            .congestion_controller_factory(Arc::new(BbrConfig::default()))
             .initial_mtu(SAFE_QUIC_MTU)
             .min_mtu(SAFE_QUIC_MTU)
-            .mtu_discovery_config(None)
+            .mtu_discovery_config(Some(mtu_disc))
             .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
             .keep_alive_interval(Some(Duration::from_secs(5)))
+            .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
+            .receive_window(VarInt::from_u32(8 * 1024 * 1024))
+            .send_window(4 * 1024 * 1024)
             .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
             .datagram_send_buffer_size(2 * 1024 * 1024);
 
@@ -174,25 +183,44 @@ impl P2pNode {
         let sig_tls_cfg =
             build_tls13_client_config(verifier, None, vec![SERVER_CTRL_ALPN.to_vec()])?;
         let connector = TlsConnector::from(Arc::new(sig_tls_cfg));
-        let tcp = TcpStream::connect(cfg.signal_addr)
+        let sig_timeout = cfg.connect_timeout;
+        let tcp = tokio::time::timeout(sig_timeout, TcpStream::connect(cfg.signal_addr))
             .await
+            .map_err(|_| anyhow!("TCP connect to signaling {} timed out after {:?}", cfg.signal_addr, sig_timeout))?
             .with_context(|| format!("connect signaling {}", cfg.signal_addr))?;
         let _ = tcp.set_nodelay(true);
-        let tls_stream = connector
-            .connect(ServerName::try_from("p2p-server").unwrap(), tcp)
-            .await?;
+        let tls_stream = tokio::time::timeout(
+            sig_timeout,
+            connector.connect(ServerName::try_from("p2p-server").unwrap(), tcp),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "TLS 1.3 handshake with signaling {} timed out after {:?} (check server status, firewall, or local VPN/Clash TUN proxy)",
+                cfg.signal_addr,
+                sig_timeout
+            )
+        })?
+        .with_context(|| format!("TLS 1.3 handshake with signaling {} failed", cfg.signal_addr))?;
         let (mut sig_reader, mut sig_writer) = tokio::io::split(tls_stream);
 
         // Register peer
-        write_signal_msg(
-            &mut sig_writer,
-            &SignalMessage::Register {
-                peer_id: cfg.peer_id.clone(),
-                cert_fp: identity.fingerprint,
-            },
+        tokio::time::timeout(
+            sig_timeout,
+            write_signal_msg(
+                &mut sig_writer,
+                &SignalMessage::Register {
+                    peer_id: cfg.peer_id.clone(),
+                    cert_fp: identity.fingerprint,
+                },
+            ),
         )
-        .await?;
-        match read_signal_msg(&mut sig_reader).await? {
+        .await
+        .map_err(|_| anyhow!("sending Register to signaling timed out"))??;
+        let reg_reply = tokio::time::timeout(sig_timeout, read_signal_msg(&mut sig_reader))
+            .await
+            .map_err(|_| anyhow!("waiting for Registered reply from signaling timed out"))??;
+        match reg_reply {
             SignalMessage::Registered {
                 peer_id,
                 observed_ip,
@@ -516,13 +544,21 @@ impl P2pNode {
             vec![P2P_ALPN.to_vec()],
         )?;
 
+        let mut mtu_disc = MtuDiscoveryConfig::default();
+        // 1350 + 48B RelayHeader = 1398 <= MAX_DATAGRAM_PAYLOAD (1400), safe across all P0..P5 tiers.
+        mtu_disc.upper_bound(1350);
+
         let mut transport_cfg = TransportConfig::default();
         transport_cfg
+            .congestion_controller_factory(Arc::new(BbrConfig::default()))
             .initial_mtu(SAFE_QUIC_MTU)
             .min_mtu(SAFE_QUIC_MTU)
-            .mtu_discovery_config(None)
+            .mtu_discovery_config(Some(mtu_disc))
             .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
             .keep_alive_interval(Some(Duration::from_secs(5)))
+            .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
+            .receive_window(VarInt::from_u32(8 * 1024 * 1024))
+            .send_window(4 * 1024 * 1024)
             .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
             .datagram_send_buffer_size(2 * 1024 * 1024);
 
