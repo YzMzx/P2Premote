@@ -80,7 +80,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             archive_ext: tar.gz
             bin_ext: ""
-            cross_apt: gcc-aarch64-linux-gnu
+            cross_apt: "gcc-aarch64-linux-gnu libc6-dev-arm64-cross"
             linker_env_name: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
             linker_bin: aarch64-linux-gnu-gcc
             cc_env_name: CC_aarch64_unknown_linux_gnu
@@ -94,7 +94,7 @@ jobs:
             linker_bin: ""
             cc_env_name: ""
           - platform: macos-aarch64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             archive_ext: tar.gz
             bin_ext: ""
@@ -103,7 +103,7 @@ jobs:
             linker_bin: ""
             cc_env_name: ""
           - platform: macos-x86_64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             archive_ext: tar.gz
             bin_ext: ""
@@ -130,6 +130,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends ${{ matrix.cross_apt }}
           echo "${{ matrix.linker_env_name }}=${{ matrix.linker_bin }}" >> "$GITHUB_ENV"
           echo "${{ matrix.cc_env_name }}=${{ matrix.linker_bin }}" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
