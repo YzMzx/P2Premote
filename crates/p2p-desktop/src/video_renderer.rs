@@ -1,9 +1,11 @@
 use bytemuck::{Pod, Zeroable};
+use p2p_media::{DecodedGpuFrame, DecodedPixelFormat};
 use wgpu::util::DeviceExt;
 
-const VIDEO_WGSL: &str = r#"
+const RGBA_WGSL: &str = r#"
 struct Uniforms {
-    rect: vec4<f32>, // ndc_x_min, ndc_y_min, ndc_x_max, ndc_y_max
+    rect: vec4<f32>,   // ndc_x_min, ndc_y_min, ndc_x_max, ndc_y_max
+    params: vec4<f32>, // unused for RGBA/cursor
 };
 
 @group(0) @binding(0) var video_tex: texture_2d<f32>;
@@ -36,10 +38,91 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const NV12_WGSL: &str = r#"
+struct Uniforms {
+    rect: vec4<f32>,   // ndc_x_min, ndc_y_min, ndc_x_max, ndc_y_max
+    params: vec4<f32>, // x = is_bt709 (1.0/0.0), y = surface_is_srgb (1.0/0.0)
+};
+
+@group(0) @binding(0) var y_tex: texture_2d<f32>;
+@group(0) @binding(1) var uv_tex: texture_2d<f32>;
+@group(0) @binding(2) var video_sampler: sampler;
+@group(0) @binding(3) var<uniform> u: Uniforms;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var uv = vec2<f32>(0.0, 0.0);
+    if (idx == 1u) { uv = vec2<f32>(1.0, 0.0); }
+    else if (idx == 2u) { uv = vec2<f32>(0.0, 1.0); }
+    else if (idx == 3u) { uv = vec2<f32>(1.0, 1.0); }
+
+    let x = mix(u.rect.x, u.rect.z, uv.x);
+    let y = mix(u.rect.w, u.rect.y, uv.y);
+    var out: VsOut;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(low, high, c > vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let y_raw = textureSample(y_tex, video_sampler, in.uv).r;
+    let uv_raw = textureSample(uv_tex, video_sampler, in.uv).rg;
+
+    // Limited-range Y (16..235) and Cb/Cr (16..240)
+    let y = (y_raw - 0.0627451) * 1.1643836;
+    let cb = (uv_raw.x - 0.5019608) * 1.1383929;
+    let cr = (uv_raw.y - 0.5019608) * 1.1383929;
+
+    var rgb: vec3<f32>;
+    if (u.params.x > 0.5) {
+        // BT.709 (HD / GPU VideoProcessorBlt default)
+        rgb = vec3<f32>(
+            y + 1.5748 * cr,
+            y - 0.187324 * cb - 0.468124 * cr,
+            y + 1.8556 * cb,
+        );
+    } else {
+        // BT.601 (SD / fallback)
+        rgb = vec3<f32>(
+            y + 1.402 * cr,
+            y - 0.344136 * cb - 0.714136 * cr,
+            y + 1.772 * cb,
+        );
+    }
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // Convert sRGB -> linear when rendering into an sRGB swapchain so GPU hardware encodes sRGB once.
+    if (u.params.y > 0.5) {
+        rgb = srgb_to_linear(rgb);
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+"#;
+
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct RectUniform {
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
+struct VideoUniforms {
     rect: [f32; 4],
+    params: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveVideoMode {
+    None,
+    Rgba,
+    Nv12,
 }
 
 /// Fitted physical pixel rectangle where the remote desktop video is drawn inside the window.
@@ -66,19 +149,32 @@ impl VideoViewportRect {
     }
 }
 
-/// Native GPU wgpu video texture uploader, aspect-preserving renderer & hardware cursor overlay.
+/// Native GPU wgpu video renderer supporting direct dual-texture NV12 (R8 + RG8 -> BT.709/BT.601
+/// WGSL shader), RGBA fallback (JPEG/RawRgba), and alpha-blended hardware cursor overlay.
 pub struct WgpuVideoRenderer {
-    pipeline: wgpu::RenderPipeline,
+    rgba_pipeline: wgpu::RenderPipeline,
+    nv12_pipeline: wgpu::RenderPipeline,
     cursor_pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    rgba_bgl: wgpu::BindGroupLayout,
+    nv12_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
-    texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
+    surface_is_srgb: bool,
+    // RGBA video surface (JPEG / RawRgba)
+    rgba_texture: wgpu::Texture,
+    rgba_bind_group: wgpu::BindGroup,
+    rgba_dims: (u32, u32),
+    // Native NV12 video surfaces (H.264 DXVA / SW): Y (R8Unorm WxH) + UV (Rg8Unorm W/2 x H/2)
+    y_texture: wgpu::Texture,
+    uv_texture: wgpu::Texture,
+    nv12_bind_group: wgpu::BindGroup,
+    nv12_dims: (u32, u32),
+    nv12_is_bt709: bool,
+    // Active video dimensions & cached uniform state
+    active_mode: ActiveVideoMode,
     frame_width: u32,
     frame_height: u32,
-    has_frame: bool,
-    last_ndc_rect: Option<[f32; 4]>,
+    last_uniforms: Option<VideoUniforms>,
     // Remote hardware cursor GPU overlay (updated at 60-144Hz independently of static video frames)
     cursor_uniform_buf: wgpu::Buffer,
     cursor_texture: wgpu::Texture,
@@ -97,13 +193,18 @@ impl WgpuVideoRenderer {
         queue: &wgpu::Queue,
         surface_format: wgpu::TextureFormat,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("p2p-video-shader"),
-            source: wgpu::ShaderSource::Wgsl(VIDEO_WGSL.into()),
+        let surface_is_srgb = surface_format.is_srgb();
+        let rgba_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("p2p-video-rgba-shader"),
+            source: wgpu::ShaderSource::Wgsl(RGBA_WGSL.into()),
+        });
+        let nv12_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("p2p-video-nv12-shader"),
+            source: wgpu::ShaderSource::Wgsl(NV12_WGSL.into()),
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("p2p-video-bgl"),
+        let rgba_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("p2p-video-rgba-bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -123,7 +224,7 @@ impl WgpuVideoRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -134,82 +235,180 @@ impl WgpuVideoRenderer {
             ],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("p2p-video-pl"),
-            bind_group_layouts: &[&bind_group_layout],
+        let nv12_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("p2p-video-nv12-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let rgba_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("p2p-video-rgba-layout"),
+            bind_group_layouts: &[&rgba_bgl],
+            push_constant_ranges: &[],
+        });
+        let nv12_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("p2p-video-nv12-layout"),
+            bind_group_layouts: &[&nv12_bgl],
             push_constant_ranges: &[],
         });
 
-        let make_pipeline = |label: &str, blend: wgpu::BlendState| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
+        let rgba_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("p2p-video-rgba-pipeline"),
+            layout: Some(&rgba_layout),
+            vertex: wgpu::VertexState {
+                module: &rgba_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &rgba_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
-        let pipeline = make_pipeline("p2p-video-pipeline", wgpu::BlendState::REPLACE);
-        let cursor_pipeline =
-            make_pipeline("p2p-cursor-pipeline", wgpu::BlendState::ALPHA_BLENDING);
+        let nv12_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("p2p-video-nv12-pipeline"),
+            layout: Some(&nv12_layout),
+            vertex: wgpu::VertexState {
+                module: &nv12_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &nv12_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let cursor_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("p2p-cursor-pipeline"),
+            layout: Some(&rgba_layout),
+            vertex: wgpu::VertexState {
+                module: &rgba_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &rgba_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("p2p-video-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
 
+        let init_uniform = VideoUniforms {
+            rect: [-1.0, -1.0, 1.0, 1.0],
+            params: [1.0, if surface_is_srgb { 1.0 } else { 0.0 }, 0.0, 0.0],
+        };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("p2p-video-rect-uniform"),
-            contents: bytemuck::bytes_of(&RectUniform {
-                rect: [-1.0, -1.0, 1.0, 1.0],
-            }),
+            contents: bytemuck::bytes_of(&init_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-
         let cursor_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("p2p-cursor-rect-uniform"),
-            contents: bytemuck::bytes_of(&RectUniform {
+            contents: bytemuck::bytes_of(&VideoUniforms {
                 rect: [-2.0, -2.0, -2.0, -2.0],
+                params: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let (texture, bind_group) = Self::create_texture_and_bg(
-            device,
-            &bind_group_layout,
-            &sampler,
-            &uniform_buf,
-            2,
-            2,
-        );
+        let (rgba_texture, rgba_bind_group) =
+            Self::create_rgba_texture_and_bg(device, &rgba_bgl, &sampler, &uniform_buf, 2, 2);
         let blank = [18u8, 22, 30, 255].repeat(4);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &texture,
+                texture: &rgba_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -227,9 +426,12 @@ impl WgpuVideoRenderer {
             },
         );
 
-        let (cursor_texture, cursor_bind_group) = Self::create_texture_and_bg(
+        let (y_texture, uv_texture, nv12_bind_group) =
+            Self::create_nv12_textures_and_bg(device, &nv12_bgl, &sampler, &uniform_buf, 2, 2);
+
+        let (cursor_texture, cursor_bind_group) = Self::create_rgba_texture_and_bg(
             device,
-            &bind_group_layout,
+            &rgba_bgl,
             &sampler,
             &cursor_uniform_buf,
             2,
@@ -237,17 +439,26 @@ impl WgpuVideoRenderer {
         );
 
         Self {
-            pipeline,
+            rgba_pipeline,
+            nv12_pipeline,
             cursor_pipeline,
-            bind_group_layout,
+            rgba_bgl,
+            nv12_bgl,
             sampler,
             uniform_buf,
-            texture,
-            bind_group,
+            surface_is_srgb,
+            rgba_texture,
+            rgba_bind_group,
+            rgba_dims: (2, 2),
+            y_texture,
+            uv_texture,
+            nv12_bind_group,
+            nv12_dims: (2, 2),
+            nv12_is_bt709: true,
+            active_mode: ActiveVideoMode::None,
             frame_width: 2,
             frame_height: 2,
-            has_frame: false,
-            last_ndc_rect: None,
+            last_uniforms: None,
             cursor_uniform_buf,
             cursor_texture,
             cursor_bind_group,
@@ -260,7 +471,7 @@ impl WgpuVideoRenderer {
         }
     }
 
-    fn create_texture_and_bg(
+    fn create_rgba_texture_and_bg(
         device: &wgpu::Device,
         bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
@@ -269,7 +480,7 @@ impl WgpuVideoRenderer {
         height: u32,
     ) -> (wgpu::Texture, wgpu::BindGroup) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("p2p-remote-desktop-tex"),
+            label: Some("p2p-remote-desktop-rgba-tex"),
             size: wgpu::Extent3d {
                 width: width.max(1),
                 height: height.max(1),
@@ -284,7 +495,7 @@ impl WgpuVideoRenderer {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("p2p-video-bg"),
+            label: Some("p2p-video-rgba-bg"),
             layout: bgl,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -304,54 +515,207 @@ impl WgpuVideoRenderer {
         (texture, bind_group)
     }
 
-    pub fn upload_frame(
+    fn create_nv12_textures_and_bg(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        uniform_buf: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
+        let w = width.max(2);
+        let h = height.max(2);
+        let uv_w = (w / 2).max(1);
+        let uv_h = (h / 2).max(1);
+
+        let y_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("p2p-remote-desktop-y-tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let uv_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("p2p-remote-desktop-uv-tex"),
+            size: wgpu::Extent3d {
+                width: uv_w,
+                height: uv_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("p2p-video-nv12-bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+            ],
+        });
+        (y_tex, uv_tex, bind_group)
+    }
+
+    /// Uploads a decoded NV12 or RGBA video frame to GPU textures.
+    /// NV12 uploads Y (R8Unorm) + UV (Rg8Unorm) directly — 62.5% less PCIe bandwidth than RGBA.
+    pub fn upload_gpu_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
+        frame: &DecodedGpuFrame,
     ) {
-        if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+        let width = frame.width;
+        let height = frame.height;
+        if width == 0 || height == 0 {
             return;
         }
-        if width != self.frame_width || height != self.frame_height {
-            let (tex, bg) = Self::create_texture_and_bg(
-                device,
-                &self.bind_group_layout,
-                &self.sampler,
-                &self.uniform_buf,
-                width,
-                height,
-            );
-            self.texture = tex;
-            self.bind_group = bg;
-            self.frame_width = width;
-            self.frame_height = height;
+        match frame.format {
+            DecodedPixelFormat::Nv12 {
+                y_stride,
+                uv_offset,
+                is_bt709,
+            } => {
+                let y_bytes_needed = (y_stride as usize).saturating_mul(height as usize);
+                let uv_h = height / 2;
+                let uv_w = width / 2;
+                let uv_bytes_needed = (y_stride as usize).saturating_mul(uv_h as usize);
+                if uv_w == 0
+                    || uv_h == 0
+                    || uv_offset < y_bytes_needed
+                    || frame.data.len() < uv_offset + uv_bytes_needed
+                {
+                    return;
+                }
+                if self.nv12_dims != (width, height) {
+                    let (y_tex, uv_tex, bg) = Self::create_nv12_textures_and_bg(
+                        device,
+                        &self.nv12_bgl,
+                        &self.sampler,
+                        &self.uniform_buf,
+                        width,
+                        height,
+                    );
+                    self.y_texture = y_tex;
+                    self.uv_texture = uv_tex;
+                    self.nv12_bind_group = bg;
+                    self.nv12_dims = (width, height);
+                }
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.y_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &frame.data[..y_bytes_needed],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(y_stride),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.uv_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &frame.data[uv_offset..uv_offset + uv_bytes_needed],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(y_stride),
+                        rows_per_image: Some(uv_h),
+                    },
+                    wgpu::Extent3d {
+                        width: uv_w,
+                        height: uv_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.nv12_is_bt709 = is_bt709;
+                self.frame_width = width;
+                self.frame_height = height;
+                self.active_mode = ActiveVideoMode::Nv12;
+            }
+            DecodedPixelFormat::Rgba => {
+                let needed = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+                if frame.data.len() < needed {
+                    return;
+                }
+                if self.rgba_dims != (width, height) {
+                    let (tex, bg) = Self::create_rgba_texture_and_bg(
+                        device,
+                        &self.rgba_bgl,
+                        &self.sampler,
+                        &self.uniform_buf,
+                        width,
+                        height,
+                    );
+                    self.rgba_texture = tex;
+                    self.rgba_bind_group = bg;
+                    self.rgba_dims = (width, height);
+                }
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.rgba_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &frame.data[..needed],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.frame_width = width;
+                self.frame_height = height;
+                self.active_mode = ActiveVideoMode::Rgba;
+            }
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &rgba[..(width as usize * height as usize * 4)],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.has_frame = true;
     }
 
-    /// Uploads a new remote hardware pointer RGBA bitmap to the GPU overlay texture.
+    /// Uploads a new RGBA8888 remote hardware pointer shape texture.
     pub fn upload_cursor_shape(
         &mut self,
         device: &wgpu::Device,
@@ -366,9 +730,9 @@ impl WgpuVideoRenderer {
             return;
         }
         if width != self.cursor_width || height != self.cursor_height {
-            let (tex, bg) = Self::create_texture_and_bg(
+            let (tex, bg) = Self::create_rgba_texture_and_bg(
                 device,
-                &self.bind_group_layout,
+                &self.rgba_bgl,
                 &self.sampler,
                 &self.cursor_uniform_buf,
                 width,
@@ -420,10 +784,11 @@ impl WgpuVideoRenderer {
         }
         let cx = viewport.x + (x_norm as f32 / 65535.0) * viewport.w;
         let cy = viewport.y + (y_norm as f32 / 65535.0) * viewport.h;
-        let cw = self.cursor_width as f32 * scale_factor.clamp(0.75, 2.0);
-        let ch = self.cursor_height as f32 * scale_factor.clamp(0.75, 2.0);
-        let hx = self.cursor_hotspot.0 * scale_factor.clamp(0.75, 2.0);
-        let hy = self.cursor_hotspot.1 * scale_factor.clamp(0.75, 2.0);
+        let sf = scale_factor.clamp(0.75, 2.0);
+        let cw = self.cursor_width as f32 * sf;
+        let ch = self.cursor_height as f32 * sf;
+        let hx = self.cursor_hotspot.0 * sf;
+        let hy = self.cursor_hotspot.1 * sf;
 
         let x0 = cx - hx;
         let y0 = cy - hy;
@@ -439,14 +804,17 @@ impl WgpuVideoRenderer {
             queue.write_buffer(
                 &self.cursor_uniform_buf,
                 0,
-                bytemuck::bytes_of(&RectUniform { rect }),
+                bytemuck::bytes_of(&VideoUniforms {
+                    rect,
+                    params: [0.0; 4],
+                }),
             );
             self.last_cursor_ndc_rect = Some(rect);
         }
     }
 
     pub fn has_frame(&self) -> bool {
-        self.has_frame
+        self.active_mode != ActiveVideoMode::None
     }
 
     #[allow(dead_code)]
@@ -454,7 +822,8 @@ impl WgpuVideoRenderer {
         (self.frame_width, self.frame_height)
     }
 
-    /// Computes fitted physical viewport rectangle below `top_inset_px` and updates GPU uniform.
+    /// Computes fitted physical viewport rectangle below `top_inset_px` and updates GPU uniform
+    /// ONLY when the NDC rect or NV12 color-space parameters actually change.
     pub fn compute_viewport(
         &mut self,
         queue: &wgpu::Queue,
@@ -482,14 +851,18 @@ impl WgpuVideoRenderer {
         let ndc_y1 = 1.0 - (y / hf) * 2.0;
         let ndc_y0 = 1.0 - ((y + draw_h) / hf) * 2.0;
 
-        let rect = [ndc_x0, ndc_y0, ndc_x1, ndc_y1];
-        if self.last_ndc_rect != Some(rect) {
-            queue.write_buffer(
-                &self.uniform_buf,
-                0,
-                bytemuck::bytes_of(&RectUniform { rect }),
-            );
-            self.last_ndc_rect = Some(rect);
+        let uniforms = VideoUniforms {
+            rect: [ndc_x0, ndc_y0, ndc_x1, ndc_y1],
+            params: [
+                if self.nv12_is_bt709 { 1.0 } else { 0.0 },
+                if self.surface_is_srgb { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+        };
+        if self.last_uniforms != Some(uniforms) {
+            queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            self.last_uniforms = Some(uniforms);
         }
 
         VideoViewportRect {
@@ -500,18 +873,69 @@ impl WgpuVideoRenderer {
         }
     }
 
-    pub fn render<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        if !self.has_frame {
-            return;
+    /// Draws the active NV12/RGBA video frame + hardware cursor overlay inside the shared RenderPass.
+    pub fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
+        match self.active_mode {
+            ActiveVideoMode::Nv12 => {
+                pass.set_pipeline(&self.nv12_pipeline);
+                pass.set_bind_group(0, &self.nv12_bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
+            ActiveVideoMode::Rgba => {
+                pass.set_pipeline(&self.rgba_pipeline);
+                pass.set_bind_group(0, &self.rgba_bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
+            ActiveVideoMode::None => return,
         }
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.draw(0..4, 0..1);
 
         if self.has_cursor_shape && self.cursor_visible {
             pass.set_pipeline(&self.cursor_pipeline);
             pass.set_bind_group(0, &self.cursor_bind_group, &[]);
             pass.draw(0..4, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgsl_nv12_and_rgba_pipelines_compile_on_wgpu() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        })) else {
+            // Headless CI runner without GPU adapter
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor::default(),
+            None,
+        )) else {
+            return;
+        };
+        let mut renderer =
+            WgpuVideoRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let nv12 = DecodedGpuFrame {
+            width: 64,
+            height: 36,
+            format: DecodedPixelFormat::Nv12 {
+                y_stride: 64,
+                uv_offset: 64 * 36,
+                is_bt709: true,
+            },
+            data: vec![128u8; 64 * 36 * 3 / 2],
+        };
+        renderer.upload_gpu_frame(&device, &queue, &nv12);
+        assert!(renderer.has_frame());
+        assert_eq!(renderer.frame_size(), (64, 36));
+        let vp = renderer.compute_viewport(&queue, 1280, 720, 36.0);
+        assert!(vp.y >= 36.0 && vp.w > 0.0 && vp.h > 0.0);
+        let mapped = vp.map_to_normalized(vp.x + vp.w * 0.5, vp.y + vp.h * 0.5);
+        assert_eq!(mapped, Some((32768, 32768)));
     }
 }

@@ -3,8 +3,8 @@ use bytes::Bytes;
 use p2p_core::{NodeConfig, P2pNode, ReassembledVideoFrame, RemoteSession};
 use p2p_media::{
     AudioCapturer, AudioPlayer, AutoVideoDecoder, AutoVideoEncoder, CapturedStepFrame,
-    CursorShapeData, DecodedVideoFrame, GpuNv12Frame, HighResTimerGuard, ScreenCapturer,
-    SystemClipboard, SystemInputInjector, VideoEncoderPreference,
+    CursorShapeData, DecodedGpuFrame, DecodedPixelFormat, GpuNv12Frame, HighResTimerGuard,
+    ScreenCapturer, SystemClipboard, SystemInputInjector, VideoEncoderPreference,
 };
 use p2p_proto::app::{
     decode_rgba_rle, encode_rgba_rle, AuthControlMsg, MouseMoveMode, PermissionBits,
@@ -110,7 +110,10 @@ pub struct SharedSessionState {
     pub fps: Mutex<f32>,
     pub mbps: Mutex<f32>,
     pub dropped_frames: AtomicU64,
-    pub latest_frame: Mutex<Option<DecodedVideoFrame>>,
+    pub latest_frame: Mutex<Option<DecodedGpuFrame>>,
+    /// 3-slot ping-pong buffer pool recycled from the wgpu render thread back to the decode thread
+    /// so steady-state NV12/RGBA decoding performs zero per-frame heap allocations.
+    pub recycled_frame_bufs: Mutex<Vec<Vec<u8>>>,
     pub frame_generation: AtomicU64,
     pub cursor_pos: Mutex<(bool, u16, u16)>,
     pub cursor_shape: Mutex<Option<SharedCursorShape>>,
@@ -133,6 +136,7 @@ impl Default for SharedSessionState {
             mbps: Mutex::new(0.0),
             dropped_frames: AtomicU64::new(0),
             latest_frame: Mutex::new(None),
+            recycled_frame_bufs: Mutex::new(Vec::with_capacity(3)),
             frame_generation: AtomicU64::new(0),
             cursor_pos: Mutex::new((false, 0, 0)),
             cursor_shape: Mutex::new(None),
@@ -155,6 +159,37 @@ impl SharedSessionState {
         let s = s.into();
         self.push_log(s.clone());
         *self.status_text.lock() = s;
+    }
+
+    /// Checks out a pre-allocated pixel buffer from the ping-pong pool for the decode thread.
+    pub fn checkout_frame_buf(&self) -> Vec<u8> {
+        self.recycled_frame_bufs.lock().pop().unwrap_or_default()
+    }
+
+    /// Returns a pixel buffer to the ping-pong pool after GPU texture upload (keeps up to 3 buffers).
+    pub fn recycle_frame_buf(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.recycled_frame_bufs.lock();
+        if pool.len() < 3 {
+            pool.push(buf);
+        }
+    }
+
+    /// Publishes a newly decoded GPU frame and immediately recycles any unrendered previous frame's buffer.
+    pub fn publish_frame(&self, frame: DecodedGpuFrame) {
+        let replaced = self.latest_frame.lock().replace(frame);
+        self.frame_generation.fetch_add(1, Ordering::Release);
+        if let Some(old) = replaced {
+            self.recycle_frame_buf(old.data);
+        }
+    }
+
+    /// Takes the newest decoded GPU frame for upload on the render thread.
+    pub fn take_latest_frame(&self) -> Option<DecodedGpuFrame> {
+        self.latest_frame.lock().take()
     }
 }
 
@@ -463,6 +498,7 @@ async fn run_client(
     let vid_stat_remote = Arc::clone(&remote);
     std::thread::spawn(move || {
         let mut decoder = AutoVideoDecoder::new();
+        let mut logged_backend = String::new();
         let mut frames_in_sec = 0u32;
         let mut bytes_in_sec = 0usize;
         let mut last_stat = Instant::now();
@@ -478,28 +514,53 @@ async fn run_client(
                     continue;
                 }
             };
-            match decoder.decode(vframe.codec, &vframe.payload) {
-                Ok(Some(decoded)) => {
+            let mut buf = shared_vid.checkout_frame_buf();
+            match decoder.decode_into(vframe.codec, &vframe.payload, &mut buf) {
+                Ok(Some((width, height, format))) => {
+                    let backend = decoder.backend_name();
+                    if logged_backend != backend {
+                        logged_backend = backend.to_string();
+                        shared_vid.push_log(format!(
+                            "[Video RX] decoder backend: {backend} ({width}x{height})"
+                        ));
+                    }
                     let rx_stats = vid_stat_remote.video_rx_stats();
                     let mode_tag = if rx_stats.stream_frames_received > 0 {
                         "Stream"
                     } else {
                         "Dgram"
                     };
+                    let fmt_tag = match format {
+                        DecodedPixelFormat::Nv12 { .. } => {
+                            if backend.contains("DXVA") {
+                                "DXVA-NV12"
+                            } else {
+                                "NV12"
+                            }
+                        }
+                        DecodedPixelFormat::Rgba => "RGBA",
+                    };
                     *shared_vid.codec_summary.lock() = format!(
-                        "{} {} ({}x{})",
-                        codec_label, mode_tag, decoded.width, decoded.height
+                        "{} {} {} ({}x{})",
+                        codec_label, fmt_tag, mode_tag, width, height
                     );
                     shared_vid
                         .dropped_frames
                         .store(rx_stats.frames_dropped_incomplete, Ordering::Relaxed);
-                    *shared_vid.latest_frame.lock() = Some(decoded);
-                    shared_vid.frame_generation.fetch_add(1, Ordering::Release);
+                    shared_vid.publish_frame(DecodedGpuFrame {
+                        width,
+                        height,
+                        format,
+                        data: buf,
+                    });
                     frames_in_sec += 1;
                     wake_vid();
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    shared_vid.recycle_frame_buf(buf);
+                }
                 Err(err) => {
+                    shared_vid.recycle_frame_buf(buf);
                     warn!(%err, "video decode error");
                 }
             }

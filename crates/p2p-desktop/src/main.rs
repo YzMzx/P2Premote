@@ -164,19 +164,7 @@ impl DesktopApp {
             return;
         }
         let scale_factor = gpu.window.scale_factor() as f32;
-        let top_bar_logical = if self.shared.connected.load(Ordering::Relaxed)
-            && self.params.mode == AppMode::Client
-        {
-            if self.hud_expanded { 36.0 } else { 22.0 }
-        } else {
-            0.0
-        };
-        gpu.last_viewport = gpu.video_renderer.compute_viewport(
-            &gpu.queue,
-            win_size.width,
-            win_size.height,
-            top_bar_logical * scale_factor,
-        );
+        let mut top_hud_logical_height = 0.0f32;
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let running = self.shared.running.load(Ordering::Relaxed);
@@ -194,7 +182,7 @@ impl DesktopApp {
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
             if connected && self.params.mode == AppMode::Client {
                 // Compact top HUD bar over native wgpu remote desktop canvas
-                egui::TopBottomPanel::top("remote_hud")
+                let hud_resp = egui::TopBottomPanel::top("remote_hud")
                     .frame(
                         egui::Frame::NONE
                             .fill(egui::Color32::from_rgba_unmultiplied(16, 20, 28, 225))
@@ -246,6 +234,7 @@ impl DesktopApp {
                             });
                         });
                     });
+                top_hud_logical_height = hud_resp.response.rect.height();
             } else {
                 // Full Launcher / Host Status Panel
                 egui::CentralPanel::default()
@@ -474,32 +463,30 @@ impl DesktopApp {
 
         // Upload newest decoded remote video frame ONLY after acquiring a valid swapchain texture
         // so every queue.write_texture is immediately paired with queue.submit (zero staging memory leak!).
+        // Recycle the pixel buffer immediately into the 3-slot ping-pong pool (zero steady-state alloc).
         let gen = self.shared.frame_generation.load(Ordering::Acquire);
         if gen != gpu.last_frame_gen {
-            if let Some(decoded) = self.shared.latest_frame.lock().take() {
-                gpu.video_renderer.upload_frame(
-                    &gpu.device,
-                    &gpu.queue,
-                    decoded.width,
-                    decoded.height,
-                    &decoded.rgba,
-                );
+            if let Some(decoded) = self.shared.take_latest_frame() {
+                gpu.video_renderer
+                    .upload_gpu_frame(&gpu.device, &gpu.queue, &decoded);
+                self.shared.recycle_frame_buf(decoded.data);
                 gpu.last_frame_gen = gen;
-                let top_inset_px = if self.shared.connected.load(Ordering::Relaxed)
-                    && self.params.mode == AppMode::Client
-                {
-                    32.0 * scale_factor
-                } else {
-                    0.0
-                };
-                gpu.last_viewport = gpu.video_renderer.compute_viewport(
-                    &gpu.queue,
-                    win_size.width,
-                    win_size.height,
-                    top_inset_px,
-                );
             }
         }
+
+        // Compute viewport ONCE per frame using the exact measured egui HUD height (eliminates
+        // vertical viewport jitter, uniform cache thrashing, and mouse coordinate offset).
+        let top_inset_px = if connected && self.params.mode == AppMode::Client {
+            top_hud_logical_height * scale_factor
+        } else {
+            0.0
+        };
+        gpu.last_viewport = gpu.video_renderer.compute_viewport(
+            &gpu.queue,
+            win_size.width,
+            win_size.height,
+            top_inset_px,
+        );
 
         // Upload remote hardware pointer shape & position to GPU overlay (independent of static video frames)
         if connected && self.params.mode == AppMode::Client {
@@ -549,42 +536,22 @@ impl DesktopApp {
             &screen_desc,
         );
 
-        // Pass 1: Clear swapchain & draw native wgpu remote desktop video texture
+        // Single merged RenderPass: Clear -> native NV12/RGBA video + HW cursor -> egui HUD overlay
+        // (eliminates second RenderPass LoadOp::Load framebuffer readback overhead).
         {
-            let mut video_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("p2p-desktop-video-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.06,
-                            b: 0.09,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            if connected && self.params.mode == AppMode::Client && gpu.video_renderer.has_frame() {
-                gpu.video_renderer.render(&mut video_pass);
-            }
-        }
-
-        // Pass 2: Composite egui-wgpu HUD / Launcher overlay on top
-        {
-            let mut ui_pass = encoder
+            let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("p2p-desktop-ui-pass"),
+                    label: Some("p2p-desktop-main-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.05,
+                                g: 0.06,
+                                b: 0.09,
+                                a: 1.0,
+                            }),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -593,7 +560,10 @@ impl DesktopApp {
                     occlusion_query_set: None,
                 })
                 .forget_lifetime();
-            gpu.egui_renderer.render(&mut ui_pass, &tris, &screen_desc);
+            if connected && self.params.mode == AppMode::Client && gpu.video_renderer.has_frame() {
+                gpu.video_renderer.render(&mut pass);
+            }
+            gpu.egui_renderer.render(&mut pass, &tris, &screen_desc);
         }
 
         gpu.queue.submit(Some(encoder.finish()));
@@ -664,13 +634,22 @@ impl ApplicationHandler<UserEvent> for DesktopApp {
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            caps.present_modes[0]
+        };
+        tracing::info!(?format, ?present_mode, "configured wgpu swapchain");
+
         let size = window.inner_size();
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 1,

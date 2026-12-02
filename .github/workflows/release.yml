@@ -273,6 +273,22 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Extract annotated tag release notes (if present)
+        if: needs.prepare.outputs.should_publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          git fetch --tags --force
+          NOTES="$(git tag -l --format='%(contents)' "${TAG}" || true)"
+          if [[ -n "${NOTES}" ]]; then
+            printf '%s
+' "${NOTES}" > dist/RELEASE_NOTES.md
+            echo "HAS_TAG_NOTES=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_TAG_NOTES=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Publish GitHub Release
         if: needs.prepare.outputs.should_publish == 'true'
         uses: softprops/action-gh-release@v3
@@ -280,6 +296,7 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: P2Premote ${{ needs.prepare.outputs.tag }}
           prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          body_path: ${{ env.HAS_TAG_NOTES == 'true' && 'dist/RELEASE_NOTES.md' || '' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

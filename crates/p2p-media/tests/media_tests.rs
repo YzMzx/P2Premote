@@ -1,7 +1,7 @@
 use p2p_media::video_codec::{nv12_to_rgba, rgba_to_nv12};
 use p2p_media::{
-    AutoVideoDecoder, AutoVideoEncoder, CapturedFrame, CapturedStepFrame, ScreenCapturer,
-    VideoEncoderPreference,
+    AutoVideoDecoder, AutoVideoEncoder, CapturedFrame, CapturedStepFrame, DecodedPixelFormat,
+    ScreenCapturer, VideoEncoderPreference,
 };
 use p2p_proto::app::VideoCodec;
 
@@ -137,11 +137,74 @@ fn bgra_encode_and_midstream_keyframe_request_never_breaks_h264() {
         "must continue decoding smoothly after mid-stream keyframe request"
     );
     println!(
-        "Mid-stream keyframe test OK: backend={} codec={:?} decoded_after_kf={} hw_err={:?}",
+        "Mid-stream keyframe test OK: backend={} decoder={} codec={:?} decoded_after_kf={} hw_err={:?}",
         enc.active_codec_name(),
+        dec.backend_name(),
         initial_codec,
         decoded_after_kf,
         enc.last_hw_error()
+    );
+}
+
+#[test]
+fn dxva_hw_decode_outputs_native_nv12_with_zero_steady_state_reallocation() {
+    let w = 640u32;
+    let h = 360u32;
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            bgra[i] = 180;
+            bgra[i + 1] = ((y * 255) / h) as u8;
+            bgra[i + 2] = ((x * 255) / w) as u8;
+            bgra[i + 3] = 255;
+        }
+    }
+
+    let mut enc = AutoVideoEncoder::new(VideoEncoderPreference::Auto, 4000, 30);
+    let mut dec = AutoVideoDecoder::new();
+    let mut reused_buf: Vec<u8> = Vec::with_capacity((w * h * 4) as usize);
+    let initial_ptr = reused_buf.as_ptr();
+    let initial_cap = reused_buf.capacity();
+
+    let mut nv12_frames = 0usize;
+    let mut any_frames = 0usize;
+    for _ in 0..20 {
+        let pkts = enc.encode_bgra_packets(w, h, &bgra).unwrap();
+        for pkt in pkts {
+            if let Ok(Some((dw, dh, fmt))) = dec.decode_into(pkt.codec, &pkt.data, &mut reused_buf)
+            {
+                assert_eq!((dw, dh), (w, h));
+                any_frames += 1;
+                if let DecodedPixelFormat::Nv12 {
+                    y_stride,
+                    uv_offset,
+                    ..
+                } = fmt
+                {
+                    nv12_frames += 1;
+                    assert_eq!(y_stride, w);
+                    assert_eq!(uv_offset, (w * h) as usize);
+                    assert_eq!(reused_buf.len(), (w * h * 3 / 2) as usize);
+                }
+                // Pre-allocated ping-pong buffer must NEVER reallocate across frames!
+                assert_eq!(reused_buf.as_ptr(), initial_ptr);
+                assert_eq!(reused_buf.capacity(), initial_cap);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(any_frames > 0, "must decode at least one frame");
+    #[cfg(target_os = "windows")]
+    assert!(
+        nv12_frames > 0,
+        "Windows H.264 decoder must output native NV12 for WGSL shader rendering"
+    );
+    println!(
+        "Native NV12 zero-alloc decode test OK: decoder='{}' total_frames={} nv12_frames={}",
+        dec.backend_name(),
+        any_frames,
+        nv12_frames
     );
 }
 

@@ -12,6 +12,6 @@ pub use capture::{
 pub use clipboard::SystemClipboard;
 pub use input::SystemInputInjector;
 pub use video_codec::{
-    AutoVideoDecoder, AutoVideoEncoder, DecodedVideoFrame, EncodedVideoPacket,
-    VideoEncoderPreference,
+    AutoVideoDecoder, AutoVideoEncoder, DecodedGpuFrame, DecodedPixelFormat, DecodedVideoFrame,
+    EncodedVideoPacket, VideoEncoderPreference,
 };
