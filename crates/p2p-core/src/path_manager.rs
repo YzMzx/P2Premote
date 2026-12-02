@@ -158,9 +158,24 @@ impl HotRouteTable {
     }
 }
 
+/// Tuned BBR initial congestion window (32 KiB = ~26 packets).
+///
+/// NOTE: `quinn-proto`'s `BbrConfig::default()` defaults to 200 * 1200 = 240 KiB, which dumps
+/// an oversized burst at connection startup / after path migration and blows up home router and
+/// VPS relay queues on WAN links. 32 KiB avoids startup tail drops while BBR Startup (2.885x/RTT)
+/// still reaches >250 KiB in just 2 RTTs.
+pub const TUNED_BBR_INITIAL_WINDOW_BYTES: u64 = 32 * 1024;
+
+/// Builds a WAN/relay-safe `BbrConfig` with bounded initial congestion window.
+pub fn build_tuned_bbr_config() -> BbrConfig {
+    let mut cfg = BbrConfig::default();
+    cfg.initial_window(TUNED_BBR_INITIAL_WINDOW_BYTES);
+    cfg
+}
+
 /// BBR congestion controller factory wired to a session's `migration_epoch`.
 ///
-/// Whenever `PathManager` detects a cross-tier switch (Direct <-> Relay) or an order-of-magnitude
+/// Whenever `PathManager` detects a cross-tier switch (Direct <-> Relay) or sustained
 /// RTT jump, incrementing `migration_epoch` immediately resets the inner BBR controller's `min_rtt`,
 /// bandwidth filter, and `cwnd` on the very next packet/ACK without tearing down the QUIC connection.
 pub struct PathAwareBbrFactory {
@@ -172,7 +187,7 @@ pub struct PathAwareBbrFactory {
 impl PathAwareBbrFactory {
     pub fn new(migration_epoch: Arc<AtomicU64>) -> Self {
         Self {
-            bbr_cfg: Arc::new(BbrConfig::default()),
+            bbr_cfg: Arc::new(build_tuned_bbr_config()),
             migration_epoch,
             reset_count: Arc::new(AtomicU64::new(0)),
         }
@@ -464,11 +479,17 @@ pub struct SessionRouting {
     pub rx_virtual_addr: SocketAddr,
     pub quic_established: bool,
     pub migration_epoch: Arc<AtomicU64>,
+    pub last_migration_at: Option<Instant>,
+    /// Monotonic counter bumped on CandidateTrickle or direct-path loss to trigger a brief rapid re-punch burst.
+    pub rapid_burst_seq: u64,
     pub relay: RelayRuntime,
     pub paths: Vec<PathEntry>,
     pub next_path_id: u32,
     pub active_path_id: Option<u32>,
-    /// Fallback route if QUIC responder replies before active_path_id is elected.
+    /// Exact route where the latest QUIC packet arrived before active_path_id is elected.
+    /// Kept separate from control-plane `last_rx_route` so one-way PunchPings never hijack QUIC replies.
+    pub last_quic_rx_route: Option<PathRoute>,
+    /// General fallback route from control packets if no QUIC route has been recorded yet.
     pub last_rx_route: Option<PathRoute>,
     pub ready_notify: Arc<Notify>,
     pub direct_ready_notify: Arc<Notify>,
@@ -563,24 +584,49 @@ impl SessionRouting {
                 for &base_addr in &self.peer_public_v4_cands {
                     let ip = base_addr.ip();
                     let base_port = hint_last.unwrap_or(base_addr.port()) as i32;
-                    // 1. Primary monotonic stride progression (+1*s .. +48*s)
-                    for k in 1..=48 {
-                        let cand_port = base_port + k * stride;
-                        if (1024..=65535).contains(&cand_port) {
-                            let target = SocketAddr::new(ip, cand_port as u16);
-                            if excluded.insert(target) {
-                                self.predictive_targets.push(target);
+                    if stride.abs() > 4 {
+                        // Busy CGNAT drift (large observed delta between probe 1 & 2):
+                        // interleave fine +1..+24 steps with +k*stride right from batch 0 so both
+                        // true +1 busy CGNATs and large-stride hardware NATs hit in the first 80ms!
+                        for k in 1..=24 {
+                            for cand_port in [base_port + k * dir, base_port + k * stride] {
+                                if (1024..=65535).contains(&cand_port) {
+                                    let target = SocketAddr::new(ip, cand_port as u16);
+                                    if excluded.insert(target) {
+                                        self.predictive_targets.push(target);
+                                    }
+                                }
                             }
                         }
-                    }
-                    // 2. If stride > 1, also cover intermediate single-port offsets in case of CGNAT/OS +1 bumps
-                    if stride.abs() > 1 {
-                        for d in 1..=24 {
-                            let cand_port = base_port + d * dir;
+                        for k in 25..=48 {
+                            let cand_port = base_port + k * stride;
                             if (1024..=65535).contains(&cand_port) {
                                 let target = SocketAddr::new(ip, cand_port as u16);
                                 if excluded.insert(target) {
                                     self.predictive_targets.push(target);
+                                }
+                            }
+                        }
+                    } else {
+                        // 1. Primary monotonic stride progression (+1*s .. +48*s)
+                        for k in 1..=48 {
+                            let cand_port = base_port + k * stride;
+                            if (1024..=65535).contains(&cand_port) {
+                                let target = SocketAddr::new(ip, cand_port as u16);
+                                if excluded.insert(target) {
+                                    self.predictive_targets.push(target);
+                                }
+                            }
+                        }
+                        // 2. If stride > 1, also cover intermediate single-port offsets in case of CGNAT/OS +1 bumps
+                        if stride.abs() > 1 {
+                            for d in 1..=24 {
+                                let cand_port = base_port + d * dir;
+                                if (1024..=65535).contains(&cand_port) {
+                                    let target = SocketAddr::new(ip, cand_port as u16);
+                                    if excluded.insert(target) {
+                                        self.predictive_targets.push(target);
+                                    }
                                 }
                             }
                         }
@@ -709,7 +755,7 @@ impl SessionRouting {
         if let Some(best) = self.pick_best_healthy() {
             return Some(best.route);
         }
-        self.last_rx_route
+        self.last_quic_rx_route.or(self.last_rx_route)
     }
 
     fn pick_best_healthy(&self) -> Option<&PathEntry> {
@@ -788,20 +834,26 @@ impl SessionRouting {
         }
         self.active_path_id = Some(best_id);
 
-        // Expose significant path transitions (Direct <-> Relay or >=3x RTT shift with >=15ms delta)
-        // to Quinn so BBR cwnd/min_rtt, RTT/PTO, and PMTUD reset cleanly instead of stalling.
+        // Expose significant path transitions (Direct <-> Relay, or sustained >=3x / >=30ms RTT
+        // jump after cooldown) to Quinn so BBR cwnd/min_rtt, RTT/PTO, and PMTUD reset cleanly.
         if self.quic_established {
             if let Some((prev_prio, _, prev_rtt)) = prev_full {
                 let tier_crossed = prev_prio.is_direct() != best_prio.is_direct();
-                let rtt_jumped = match (prev_rtt, best_rtt) {
-                    (Some(a), Some(b)) => {
-                        let hi = a.max(b);
-                        let lo = a.min(b).max(1.0);
-                        hi >= lo * 3.0 && (hi - lo) >= 15.0
-                    }
-                    _ => false,
-                };
+                let cooldown_ok = self
+                    .last_migration_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(2500))
+                    .unwrap_or(true);
+                let rtt_jumped = cooldown_ok
+                    && match (prev_rtt, best_rtt) {
+                        (Some(a), Some(b)) => {
+                            let hi = a.max(b);
+                            let lo = a.min(b).max(1.0);
+                            hi >= lo * 3.0 && (hi - lo) >= 30.0
+                        }
+                        _ => false,
+                    };
                 if tier_crossed || rtt_jumped {
+                    self.last_migration_at = Some(Instant::now());
                     let new_epoch = self.migration_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                     if !self.is_initiator {
                         self.rx_virtual_addr =
@@ -853,6 +905,7 @@ pub struct PathManager {
     virtual_to_session: RwLock<HashMap<SocketAddr, SessionId>>,
     remote_udp_to_session: RwLock<HashMap<SocketAddr, SessionId>>,
     hot_routes: ArcSwap<HotRouteTable>,
+    any_tcp_outbound: AtomicBool,
     clock_start: Instant,
     coarse_now_ms: Arc<AtomicU64>,
     clock_ticker_active: AtomicBool,
@@ -892,6 +945,7 @@ impl PathManager {
             virtual_to_session: RwLock::new(HashMap::new()),
             remote_udp_to_session: RwLock::new(HashMap::new()),
             hot_routes: ArcSwap::from_pointee(HotRouteTable::default()),
+            any_tcp_outbound: AtomicBool::new(false),
             clock_start,
             coarse_now_ms,
             clock_ticker_active: AtomicBool::new(ticker_active),
@@ -943,6 +997,7 @@ impl PathManager {
             table.outbound_by_port.resize_with(m + 1, || None);
         }
 
+        let mut any_tcp = false;
         for (&sid, sess) in sessions {
             let relay_meta = HotRelayMeta {
                 role: sess.relay.role,
@@ -951,6 +1006,9 @@ impl PathManager {
             };
 
             if let Some(route) = sess.outbound_route() {
+                if route == PathRoute::TcpTlsRelay {
+                    any_tcp = true;
+                }
                 let stats = sess
                     .paths
                     .iter()
@@ -992,7 +1050,7 @@ impl PathManager {
                                 rx_virtual_addr: sess.rx_virtual_addr,
                                 stats: Arc::clone(&p.stats),
                                 needs_fallback_route: needs_fallback
-                                    && sess.last_rx_route != Some(p.route),
+                                    && sess.last_quic_rx_route != Some(p.route),
                             },
                         );
                     }
@@ -1015,6 +1073,7 @@ impl PathManager {
             );
         }
 
+        self.any_tcp_outbound.store(any_tcp, Ordering::Release);
         self.hot_routes.store(Arc::new(table));
     }
 
@@ -1074,10 +1133,13 @@ impl PathManager {
             rx_virtual_addr: virtual_addr,
             quic_established: false,
             migration_epoch: Arc::clone(&migration_epoch),
+            last_migration_at: None,
+            rapid_burst_seq: 0,
             relay: relay.clone(),
             paths: Vec::new(),
             next_path_id: 1,
             active_path_id: None,
+            last_quic_rx_route: None,
             last_rx_route: None,
             ready_notify: Arc::clone(&ready_notify),
             direct_ready_notify: Arc::clone(&direct_ready_notify),
@@ -1184,12 +1246,12 @@ impl PathManager {
             .map(|s| s.rx_virtual_addr)
     }
 
-    /// Slow-path update for `last_rx_route` when a QUIC packet arrives before initial path election.
+    /// Slow-path update for `last_quic_rx_route` when a QUIC packet arrives before initial path election.
     pub fn record_fallback_rx_route(&self, session_id: SessionId, route: PathRoute) {
         let mut sessions = self.sessions.write();
         if let Some(sess) = sessions.get_mut(&session_id) {
-            if sess.active_path_id.is_none() && sess.last_rx_route != Some(route) {
-                sess.last_rx_route = Some(route);
+            if sess.active_path_id.is_none() && sess.last_quic_rx_route != Some(route) {
+                sess.last_quic_rx_route = Some(route);
                 self.publish_hot_table(&sessions);
             }
         }
@@ -1231,6 +1293,7 @@ impl PathManager {
             if needs_rebuild {
                 sess.rebuild_predictive_targets();
             }
+            sess.rapid_burst_seq = sess.rapid_burst_seq.wrapping_add(1);
             sess.probe_wakeup.notify_one();
             self.publish_hot_table(&sessions);
         }
@@ -1412,11 +1475,24 @@ impl PathManager {
             .collect()
     }
 
-    /// Returns a `BirthdayPlan` if this peer is Cone facing a SymmetricRandom peer and no direct path is verified.
+    /// Returns a `BirthdayPlan` if this peer is Cone (or Unknown on lossy WAN fallback when
+    /// `allow_unknown_local` is true) facing a SymmetricRandom peer and no direct path is verified.
     pub fn birthday_plan(&self, session_id: SessionId) -> Option<BirthdayPlan> {
+        self.birthday_plan_with_fallback(session_id, false)
+    }
+
+    pub fn birthday_plan_with_fallback(
+        &self,
+        session_id: SessionId,
+        allow_unknown_local: bool,
+    ) -> Option<BirthdayPlan> {
         let sessions = self.sessions.read();
         let sess = sessions.get(&session_id)?;
-        if sess.punch_strategy != PunchStrategy::ConeToSymmetricRandomBirthday {
+        let eligible = sess.punch_strategy == PunchStrategy::ConeToSymmetricRandomBirthday
+            || (allow_unknown_local
+                && sess.local_nat == NatMappingKind::Unknown
+                && matches!(sess.peer_nat, NatMappingKind::SymmetricRandom { .. }));
+        if !eligible {
             return None;
         }
         if sess.paths.iter().any(|p| p.is_healthy() && p.priority.is_direct()) {
@@ -1494,7 +1570,11 @@ impl PathManager {
         let prev_last_rx = sess.last_rx_route;
         let pid = sess.add_or_get_path(eff_prio, route);
         let now_ms = self.exact_now_ms();
-        sess.last_rx_route = Some(route);
+        // Only populate fallback last_rx_route if no route is known yet or this is a relay route;
+        // never let an unverified one-way DirectUdp PunchPing clobber a working relay fallback.
+        if sess.last_rx_route.is_none() || !matches!(route, PathRoute::DirectUdp { .. }) {
+            sess.last_rx_route = Some(route);
+        }
 
         let triggered = {
             let p = sess.paths.iter_mut().find(|p| p.path_id == pid)?;
@@ -1516,7 +1596,9 @@ impl PathManager {
             }
         };
 
-        if sess.paths.len() != prev_len || (sess.active_path_id.is_none() && prev_last_rx != Some(route)) {
+        if sess.paths.len() != prev_len
+            || (sess.active_path_id.is_none() && prev_last_rx != sess.last_rx_route)
+        {
             self.publish_hot_table(&sessions);
         }
         triggered
@@ -1524,6 +1606,18 @@ impl PathManager {
 
     /// Handle an authenticated incoming PunchPong: verify path, update EWMA RTT, and re-elect active path.
     pub fn on_punch_pong(&self, session_id: SessionId, route: PathRoute, nonce: u64) {
+        self.on_punch_pong_with_ts(session_id, route, nonce, None);
+    }
+
+    /// Handle an authenticated incoming PunchPong with optional echoed `timestamp_ms` fallback
+    /// for accurate RTT estimation without injecting bogus 1.0ms samples on duplicate/untracked nonces.
+    pub fn on_punch_pong_with_ts(
+        &self,
+        session_id: SessionId,
+        route: PathRoute,
+        nonce: u64,
+        echoed_ts_ms: Option<u64>,
+    ) {
         if let PathRoute::DirectUdp { remote } = route {
             self.remote_udp_to_session
                 .write()
@@ -1550,24 +1644,37 @@ impl PathManager {
         };
 
         let now_ms = self.exact_now_ms();
+        let sess_elapsed_ms = sess.created_at.elapsed().as_millis() as u64;
         let Some(p) = sess.paths.iter_mut().find(|p| p.path_id == pid) else {
             return;
         };
 
         p.stats.record_rx(now_ms);
 
-        let rtt_ms = p
+        let measured_rtt_ms = p
             .pending_pings
             .remove(&nonce)
             .or(pred_sent)
             .map(|sent| now.duration_since(sent).as_secs_f64() * 1000.0)
-            .unwrap_or(1.0);
+            .or_else(|| {
+                let ts = echoed_ts_ms?;
+                if ts > 0 && sess_elapsed_ms >= ts {
+                    let delta = sess_elapsed_ms - ts;
+                    if delta <= 10_000 {
+                        return Some(delta as f64);
+                    }
+                }
+                None
+            });
 
-        p.rtt_ewma_ms = Some(match p.rtt_ewma_ms {
-            Some(prev) => prev * 0.75 + rtt_ms * 0.25,
-            None => rtt_ms,
-        });
+        if let Some(rtt_ms) = measured_rtt_ms {
+            p.rtt_ewma_ms = Some(match p.rtt_ewma_ms {
+                Some(prev) => prev * 0.75 + rtt_ms * 0.25,
+                None => rtt_ms,
+            });
+        }
 
+        let report_rtt = p.rtt_ewma_ms.or(measured_rtt_ms).unwrap_or(0.0);
         let was_verified = p.is_healthy();
         if !was_verified {
             p.state = PathState::Verified;
@@ -1576,7 +1683,7 @@ impl PathManager {
                 path_id = p.path_id,
                 priority = %p.priority,
                 route = ?p.route,
-                rtt_ms,
+                rtt_ms = report_rtt,
                 "path verified"
             );
             let _ = sess.event_tx.send(PathEvent::Verified {
@@ -1584,7 +1691,7 @@ impl PathManager {
                 path_id: p.path_id,
                 priority: p.priority,
                 route: p.route,
-                rtt_ms,
+                rtt_ms: report_rtt,
             });
         }
 
@@ -1595,6 +1702,37 @@ impl PathManager {
             sess.direct_ready_notify.notify_waiters();
         }
         if switched || !was_verified || sess.paths.len() != prev_len || prev_last_rx != Some(route) {
+            self.publish_hot_table(&sessions);
+        }
+    }
+
+    /// Handle an authenticated incoming `PathClose` packet: immediately mark that path Dead
+    /// and fail over to the next highest-priority healthy path without waiting for `path_timeout`.
+    pub fn on_path_close(&self, session_id: SessionId, route: PathRoute) {
+        let mut sessions = self.sessions.write();
+        let Some(sess) = sessions.get_mut(&session_id) else {
+            return;
+        };
+        let mut degraded_evt = None;
+        for p in &mut sess.paths {
+            if p.route == route && p.is_healthy() {
+                p.state = PathState::Dead;
+                degraded_evt = Some(PathEvent::Degraded {
+                    session_id,
+                    path_id: p.path_id,
+                    priority: p.priority,
+                    route: p.route,
+                });
+                break;
+            }
+        }
+        if let Some(evt) = degraded_evt {
+            let _ = sess.event_tx.send(evt);
+            sess.reevaluate_active();
+            if !sess.paths.iter().any(|p| p.priority.is_direct() && p.is_healthy()) {
+                sess.rapid_burst_seq = sess.rapid_burst_seq.wrapping_add(1);
+                sess.probe_wakeup.notify_one();
+            }
             self.publish_hot_table(&sessions);
         }
     }
@@ -1671,8 +1809,26 @@ impl PathManager {
         }
         if degraded_any {
             sess.reevaluate_active();
+            if !sess.paths.iter().any(|p| p.priority.is_direct() && p.is_healthy()) {
+                sess.rapid_burst_seq = sess.rapid_burst_seq.wrapping_add(1);
+            }
             self.publish_hot_table(&sessions);
         }
+    }
+
+    /// Current rapid-burst sequence number (incremented on CandidateTrickle or direct-path loss).
+    pub fn rapid_burst_seq(&self, session_id: SessionId) -> u64 {
+        self.sessions
+            .read()
+            .get(&session_id)
+            .map(|s| s.rapid_burst_seq)
+            .unwrap_or(0)
+    }
+
+    /// Lock-free check of whether ANY active session currently routes outbound QUIC over P5 TCP/TLS.
+    #[inline]
+    pub fn any_session_routing_tcp(&self) -> bool {
+        self.any_tcp_outbound.load(Ordering::Acquire)
     }
 
     pub fn paths_for_probe(
@@ -1739,6 +1895,16 @@ impl PathManager {
             .get(&session_id)
             .and_then(|s| s.active_path())
             .map(|p| p.priority.is_direct() && p.is_healthy())
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if the currently active path is any non-TCP path (P0..P4) and healthy.
+    pub fn active_is_non_tcp(&self, session_id: SessionId) -> bool {
+        self.sessions
+            .read()
+            .get(&session_id)
+            .and_then(|s| s.active_path())
+            .map(|p| p.route != PathRoute::TcpTlsRelay && p.is_healthy())
             .unwrap_or(false)
     }
 
@@ -1881,5 +2047,81 @@ mod tests {
         reg.migration_epoch.fetch_add(1, Ordering::AcqRel);
         ctrl.on_sent(now + Duration::from_millis(5), 1200, 2);
         assert_eq!(reset_counter.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            ctrl.initial_window(),
+            TUNED_BBR_INITIAL_WINDOW_BYTES,
+            "BBR initial_window must be tuned to 32 KiB instead of Quinn's 240 KiB default"
+        );
+    }
+
+    #[test]
+    fn route_safety_path_close_instant_failover_and_busy_cgnat_interleave() {
+        let pm = PathManager::new(Duration::from_secs(30));
+        let sid = SessionId::random();
+        let key = SessionKey::random();
+        let relay_addr: SocketAddr = "198.51.100.1:7002".parse().unwrap();
+        let direct_addr: SocketAddr = "203.0.113.8:40000".parse().unwrap();
+        let one_way_addr: SocketAddr = "203.0.113.8:40099".parse().unwrap();
+        let relay = RelayRuntime {
+            role: RelayRole::Responder,
+            auth_tag: [3u8; 16],
+            expires_unix_sec: 9_999_999_999,
+            relay_udp_addr: Some(relay_addr),
+            relay_tcp_addr: None,
+            udp_bound: true,
+            tcp_bound: false,
+            tcp_tx: None,
+        };
+        // Busy CGNAT delta = +20 must be classified as SymmetricSequential (within ±48)
+        let busy_nat = NatMappingKind::infer_from_dual_probe(
+            "203.0.113.8:40000".parse().unwrap(),
+            "203.0.113.8:40020".parse().unwrap(),
+        );
+        assert!(matches!(
+            busy_nat,
+            NatMappingKind::SymmetricSequential { stride: 20, last_port: 40020 }
+        ));
+
+        let reg = pm.register_session(
+            sid,
+            key,
+            false,
+            NatMappingKind::EndpointIndependent,
+            busy_nat,
+            &[Candidate::new(direct_addr, PathPriority::UdpNatPunch)],
+            &[],
+            relay,
+        );
+
+        // First predictive batch must interleave +1 fine steps alongside +20 stride steps!
+        let batch0 = pm.predictive_batch(sid, 0, 6);
+        assert!(batch0.contains(&"203.0.113.8:40021".parse().unwrap()));
+        assert!(batch0.contains(&"203.0.113.8:40040".parse().unwrap()));
+
+        // Before active path is elected, QUIC arrives on P4 relay -> fallback route = P4.
+        // A stray unverified one-way DirectUdp PunchPing MUST NOT hijack outbound QUIC replies!
+        pm.record_fallback_rx_route(sid, PathRoute::UdpRelay { relay_addr });
+        let _ = pm.on_punch_ping(
+            sid,
+            PathRoute::DirectUdp { remote: one_way_addr },
+            PathPriority::UdpNatPunch,
+        );
+        let resolved = pm.resolve_outbound(reg.virtual_addr).expect("outbound");
+        assert_eq!(resolved.1, PathRoute::UdpRelay { relay_addr });
+
+        // Verify both P4 and P3; check unknown-nonce pong doesn't inject bogus 1.0ms RTT.
+        pm.on_punch_pong_with_ts(sid, PathRoute::UdpRelay { relay_addr }, 99999, None);
+        pm.on_punch_pong_with_ts(sid, PathRoute::DirectUdp { remote: direct_addr }, 88888, None);
+        let active = pm.active_path_snapshot(sid).unwrap();
+        assert_eq!(active.priority, PathPriority::UdpNatPunch);
+        assert!(
+            active.rtt_ms.is_none(),
+            "untracked nonce must not poison rtt_ewma_ms with fake 1.0ms"
+        );
+
+        // PathClose on active direct path immediately fails over to P4 (without waiting 30s timeout!).
+        pm.on_path_close(sid, PathRoute::DirectUdp { remote: direct_addr });
+        let after = pm.active_path_snapshot(sid).unwrap();
+        assert_eq!(after.priority, PathPriority::UdpRelay);
     }
 }

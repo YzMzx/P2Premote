@@ -20,10 +20,32 @@ const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// so spawning 256 temporary sockets consumes minimal kernel memory until one wins promotion.
 const EPHEMERAL_UDP_BUF_BYTES: usize = 32 * 1024;
 
-/// Cap per-call UDP GSO burst to 16 segments (still cuts syscalls by ~94% on high-bitrate video
-/// while preventing Windows's raw 512-segment GSO limit from causing micro-burst bufferbloat on
-/// home routers and P4 UDP relays).
-const MAX_GSO_BURST_SEGMENTS: usize = 16;
+/// Cap per-call UDP GSO burst to 8 segments (cuts syscalls by ~87.5% on high-bitrate video
+/// while minimizing micro-burst bufferbloat on home routers / CGNATs / P4 relays and ensuring
+/// a single GSO Transmit always fits well inside one P5 TLS write batch).
+pub const MAX_GSO_BURST_SEGMENTS: usize = 8;
+
+/// Returns true if an I/O error is EMSGSIZE / WSAEMSGSIZE (normal during QUIC PMTUD probing).
+#[inline]
+fn is_msg_too_big(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(10040) // WSAEMSGSIZE
+    }
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(90) // EMSGSIZE
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err.raw_os_error() == Some(40) // EMSGSIZE
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = err;
+        false
+    }
+}
 
 /// On Windows, disable `SIO_UDP_CONNRESET` on unconnected UDP sockets so ICMP Port Unreachable
 /// replies during NAT hole-punching / port-prediction bursts never poison `recv_from` / `send_to`
@@ -219,11 +241,21 @@ impl RealUdpTransport {
             .segment_size
             .unwrap_or(transmit.contents.len())
             .max(1);
-        for seg in transmit.contents.chunks(seg_size) {
+        for (idx, seg) in transmit.contents.chunks(seg_size).enumerate() {
             match self.socket.try_send_to(seg, transmit.destination) {
                 Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
-                Err(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Only report WouldBlock if ZERO segments were transmitted; otherwise
+                    // returning WouldBlock causes Quinn to re-transmit already-sent segments 0..idx!
+                    return if idx == 0 { Err(e) } else { Ok(()) };
+                }
+                Err(e) if is_msg_too_big(&e) => continue,
+                Err(e) => {
+                    if idx == 0 {
+                        return Err(e);
+                    }
+                    continue;
+                }
             }
         }
         Ok(())
@@ -308,29 +340,27 @@ impl UdpTransport for RealUdpTransport {
         match res {
             Ok(()) => Some(Ok(())),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(Err(e)),
-            Err(e) => {
-                // On Windows VPN/TUN/Wintun drivers, WSASendMsg with UDP_SEND_MSG_SIZE or IP_ECN
-                // can return WSAEINVAL/Unsupported. Auto-fallback immediately so zero packets are lost!
-                if transmit.segment_size.is_some()
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::InvalidInput
-                            | io::ErrorKind::Unsupported
-                            | io::ErrorKind::Other
-                    )
-                {
-                    self.gso_disabled.store(true, Ordering::Relaxed);
-                    return Some(self.send_chunks_plain(transmit));
-                }
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-                ) {
-                    self.sendmsg_disabled.store(true, Ordering::Relaxed);
-                    return Some(self.send_chunks_plain(transmit));
-                }
-                // Transient errors (e.g. EMSGSIZE on MTU probe, ICMP reset): let QUIC recover cleanly.
+            Err(e) if is_msg_too_big(&e) => {
+                // Normal during QUIC PMTUD upper-bound probing; let QUIC step MTU down cleanly.
                 Some(Ok(()))
+            }
+            Err(_) => {
+                // On Windows VPN/TUN/Wintun/Clash drivers, WSASendMsg with UDP_SEND_MSG_SIZE or
+                // IP_ECN control messages can fail with WSAEINVAL/WSAEOPNOTSUPP/WSAENOPROTOOPT
+                // (often mapped to ErrorKind::Other). Immediately fall back to plain send_to and,
+                // if plain send_to succeeds, latch gso_disabled / sendmsg_disabled so zero packets drop!
+                match self.send_chunks_plain(transmit) {
+                    Ok(()) => {
+                        if transmit.segment_size.is_some() {
+                            self.gso_disabled.store(true, Ordering::Relaxed);
+                        } else {
+                            self.sendmsg_disabled.store(true, Ordering::Relaxed);
+                        }
+                        Some(Ok(()))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(Err(e)),
+                    Err(_) => Some(Ok(())),
+                }
             }
         }
     }

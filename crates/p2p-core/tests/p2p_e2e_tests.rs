@@ -1500,3 +1500,180 @@ async fn test_high_rtt_video_uni_stream_delivers_frames_without_premature_reset(
         "high-RTT video uni-stream must deliver IDR frames without premature 150ms reset; got {got_ids:?}"
     );
 }
+
+/// Regression test for Host (QUIC Server) anti-amplification deadlock on cross-tier path migration:
+/// Simulates a real unidirectional Host -> Client video stream over a 120ms RTT WAN link where
+/// the Client sends NO application traffic of its own, while live-switching P4 -> P3 -> P4.
+/// Verifies Quinn Server migrates twice cleanly and ALL video frames arrive quickly with ZERO 5s stall.
+#[tokio::test]
+async fn test_unidirectional_host_video_migration_p4_p3_p4_zero_anti_amplification_stall() {
+    use p2p_core::remote_session::RemoteSession;
+    use p2p_proto::app::{PermissionBits, VideoCodec};
+
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let ctrl_a = new_fault_controls();
+    ctrl_a.block_direct_peers.store(true, Ordering::Relaxed);
+    ctrl_a.direct_delay_ms.store(60, Ordering::Relaxed); // 60ms each way => ~120ms direct RTT
+    let ctrl_b = new_fault_controls();
+    ctrl_b.direct_delay_ms.store(60, Ordering::Relaxed);
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(75, 57011),
+        server_addrs.clone(),
+        Arc::clone(&ctrl_a),
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(76, 57012),
+        server_addrs,
+        ctrl_b,
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("uni-mig-client", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.direct_grace_period = Duration::from_millis(80);
+    cfg_a.path_timeout = Duration::from_millis(800);
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("uni-mig-host", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.path_timeout = Duration::from_millis(800);
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("uni-mig-host"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+    assert!(wait_for_priority(&sess_a, PathPriority::UdpRelay, Duration::from_secs(2)).await);
+
+    let (cli_res, host_res) = tokio::join!(
+        RemoteSession::connect_client(sess_a, "viewer", "secret", PermissionBits::ALL),
+        RemoteSession::accept_host(sess_b, "secret", PermissionBits::ALL),
+    );
+    let (_cli, mut cli_ch) = cli_res.unwrap();
+    let (host, _host_ch) = host_res.unwrap();
+
+    // Phase 1 (P4): send initial IDR
+    host.send_video_frame_stream(1, 1000, VideoCodec::H264, true, vec![0x11u8; 8 * 1024])
+        .await
+        .unwrap();
+    let f1 = tokio::time::timeout(Duration::from_secs(2), cli_ch.video_rx.recv())
+        .await
+        .expect("phase 1 frame timeout")
+        .unwrap();
+    assert_eq!(f1.frame_id, 1);
+    let vaddr_p4 = host.session().remote_virtual_addr();
+
+    // Phase 2: lift direct block -> P4 -> P3 live migration while Client sends ZERO app traffic!
+    ctrl_a.block_direct_peers.store(false, Ordering::Relaxed);
+    assert!(wait_for_priority(host.session(), PathPriority::UdpNatPunch, Duration::from_secs(3)).await);
+    // Give the anti-amplification NetProbe kick a moment to trigger & validate Host's new path,
+    // then send a large 24 KiB IDR (>> 3x tiny ACK anti-amplification limit!).
+    let t_p3 = tokio::time::Instant::now();
+    host.send_video_frame_stream(2, 50_000, VideoCodec::H264, true, vec![0x22u8; 24 * 1024])
+        .await
+        .unwrap();
+    let f2 = tokio::time::timeout(Duration::from_millis(1800), cli_ch.video_rx.recv())
+        .await
+        .expect("phase 2 P3 migrated IDR must arrive fast without 5s anti-amplification deadlock")
+        .unwrap();
+    assert_eq!(f2.frame_id, 2);
+    assert!(t_p3.elapsed() < Duration::from_millis(1800));
+    let vaddr_p3 = host.session().remote_virtual_addr();
+    assert_ne!(vaddr_p3.ip(), vaddr_p4.ip(), "Host QUIC Server must migrate virtual IP on P4->P3");
+
+    // Phase 3: block direct again -> P3 -> P4 live failover while Client sends ZERO app traffic!
+    ctrl_a.block_direct_peers.store(true, Ordering::Relaxed);
+    assert!(wait_for_priority(host.session(), PathPriority::UdpRelay, Duration::from_secs(3)).await);
+    let t_back = tokio::time::Instant::now();
+    host.send_video_frame_stream(3, 100_000, VideoCodec::H264, true, vec![0x33u8; 24 * 1024])
+        .await
+        .unwrap();
+    let f3 = tokio::time::timeout(Duration::from_millis(1800), cli_ch.video_rx.recv())
+        .await
+        .expect("phase 3 P4 failover IDR must arrive fast without anti-amplification deadlock")
+        .unwrap();
+    assert_eq!(f3.frame_id, 3);
+    assert!(t_back.elapsed() < Duration::from_millis(1800));
+    let vaddr_back = host.session().remote_virtual_addr();
+    assert_ne!(vaddr_back.ip(), vaddr_p3.ip(), "Host QUIC Server must migrate virtual IP on P3->P4");
+}
+
+/// Regression test for automatic Host signaling reconnection after server restart / TCP drop:
+/// Verifies a Host P2pNode automatically reconnects and re-registers on the exact same peer_id
+/// when p2p-server restarts, allowing a fresh Client to connect without restarting the Host.
+#[tokio::test]
+async fn test_signaling_auto_reconnect_after_server_restart() {
+    let cert_dir = std::env::temp_dir().join(format!("p2p-sig-reconn-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&cert_dir).unwrap();
+
+    let mut srv_cfg = ServerConfig::default();
+    srv_cfg.cert_dir = Some(cert_dir.clone());
+    let srv1 = start_server(srv_cfg.clone()).await.unwrap();
+    let fixed_signal_addr = srv1.signal_addr;
+    let fixed_fp = srv1.tls_cert_fp;
+
+    let mut host_cfg = NodeConfig::new("reconn-host", fixed_signal_addr);
+    host_cfg.server_cert_fp = Some(fixed_fp);
+    host_cfg.gather_system_interfaces = false;
+    host_cfg.udp_v6_bind = None;
+    let host_node = P2pNode::start(host_cfg).await.unwrap();
+    let host_udp = host_node.local_v4_addr();
+    let _ = host_udp;
+
+    // Shut down server #1 -> Host's signaling TLS stream closes cleanly.
+    srv1.shutdown();
+    drop(srv1);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Restart server #2 on the EXACT same signal port & persisted Ed25519 TLS cert!
+    srv_cfg.signal_bind = fixed_signal_addr;
+    let srv2 = start_server(srv_cfg).await.unwrap();
+    assert_eq!(srv2.tls_cert_fp, fixed_fp);
+
+    // Wait up to 3s for Host's signaling supervisor to auto-reconnect and re-register,
+    // then connect from a fresh Client and verify full QUIC stream + datagram!
+    let mut client_cfg = NodeConfig::new("reconn-client", fixed_signal_addr);
+    client_cfg.server_cert_fp = Some(fixed_fp);
+    client_cfg.gather_system_interfaces = false;
+    client_cfg.udp_v6_bind = None;
+    let client_node = P2pNode::start(client_cfg).await.unwrap();
+
+    let mut connected_pair = None;
+    for _ in 0..10 {
+        let accept_fut = host_node.accept();
+        let connect_fut = client_node.connect("reconn-host");
+        tokio::select! {
+            res = async {
+                let (c, h) = tokio::join!(connect_fut, accept_fut);
+                (c, h)
+            } => {
+                if let (Ok(c), Ok(h)) = res {
+                    connected_pair = Some((c, h));
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    let (sess_c, sess_h) = connected_pair.expect("Host must auto-reconnect to restarted signaling server");
+    verify_quic_stream_and_datagram(&sess_c, &sess_h, "after-signaling-reconnect").await;
+
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}

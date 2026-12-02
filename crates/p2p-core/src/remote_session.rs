@@ -1085,7 +1085,7 @@ impl RemoteSession {
             let gop_watch_tx_shared = gop_watch_tx;
             let gop_watch_rx_shared = gop_watch_rx;
             let buf_pool = video_buf_pool;
-            let mut shut = shutdown_rx;
+            let mut shut = shutdown_rx.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1214,6 +1214,62 @@ impl RemoteSession {
                                     }
                                 }
                             });
+                        }
+                    }
+                }
+            });
+        }
+
+        // 4. Anti-amplification migration unblocker (Client side):
+        // When P0..P5 switches paths on a mostly unidirectional Host->Client video session,
+        // the Host (QUIC Server) migrates to a fresh virtual IP with total_recvd = 0 and is
+        // anti-amplification blocked until the Client sends packets on the new path. Firing
+        // lightweight padded NetProbe datagrams (0ms, 30ms, 150ms) immediately supplies >1200B
+        // credit so Quinn Server sends PATH_CHALLENGE and validates the new path in 1 RTT!
+        if inner.connection().side() == quinn::Side::Client {
+            let sess = Arc::clone(&inner);
+            let mut path_rx = inner.subscribe_path_events();
+            let mut shut = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut kick_id: u32 = 0x8000_0001;
+                loop {
+                    tokio::select! {
+                        _ = shut.changed() => {
+                            if *shut.borrow() { break; }
+                        }
+                        evt = path_rx.recv() => {
+                            let Ok(evt) = evt else { break; };
+                            if let PathEvent::Switched { from: Some(_), .. } = evt {
+                                let s = Arc::clone(&sess);
+                                let mut shut_k = shut.clone();
+                                let base_id = kick_id;
+                                kick_id = kick_id.wrapping_add(4);
+                                tokio::spawn(async move {
+                                    let rtt_ms = (s.connection().rtt().as_millis() as u64).clamp(20, 400);
+                                    // Cumulative delays: 0ms, +30ms, +(rtt/2+30)ms, +(rtt/2+40)ms
+                                    let waits_ms = [0u64, 30, rtt_ms / 2 + 30, rtt_ms / 2 + 40];
+                                    for (idx, wait_ms) in waits_ms.into_iter().enumerate() {
+                                        if wait_ms > 0 {
+                                            tokio::select! {
+                                                _ = shut_k.wait_for(|v| *v) => return,
+                                                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                                            }
+                                        }
+                                        if *shut_k.borrow() || s.connection().close_reason().is_some() {
+                                            return;
+                                        }
+                                        // 420B padding -> ~444B packet -> 3x anti-amplification = 1332B >= 1200B MTU!
+                                        let dg = AppDatagram::NetProbe {
+                                            probe_id: base_id.wrapping_add(idx as u32),
+                                            is_ack: false,
+                                            send_ts_us: now_unix_us(),
+                                            peer_rx_ts_us: 0,
+                                            padding_len: 420,
+                                        };
+                                        let _ = s.send_datagram(dg.encode());
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -1590,7 +1646,10 @@ impl RemoteSession {
             *guard = Some(send);
         }
         let send = guard.as_mut().unwrap();
-        write_reliable_input(send, &event).await?;
+        if let Err(err) = write_reliable_input(send, &event).await {
+            *guard = None;
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -1604,7 +1663,10 @@ impl RemoteSession {
             *guard = Some(send);
         }
         let send = guard.as_mut().unwrap();
-        write_clipboard_msg(send, msg).await?;
+        if let Err(err) = write_clipboard_msg(send, msg).await {
+            *guard = None;
+            return Err(err.into());
+        }
         Ok(())
     }
 

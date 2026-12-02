@@ -1,6 +1,8 @@
 use crate::candidates::{classify_reflexive_candidate, gather_local_candidates};
 use crate::mux_socket::MuxSocket;
-use crate::path_manager::{PathAwareBbrFactory, PathEvent, PathManager, PathSnapshot, RelayRuntime};
+use crate::path_manager::{
+    build_tuned_bbr_config, PathAwareBbrFactory, PathEvent, PathManager, PathSnapshot, RelayRuntime,
+};
 use crate::prober::{spawn_session_prober, spawn_symmetric_birthday_round};
 use crate::transport::{RealUdpTransport, UdpTransport};
 use anyhow::{anyhow, Context, Result};
@@ -14,10 +16,9 @@ use p2p_proto::tls::{
     build_tls13_client_config, build_tls13_server_config, PinnedClientCertVerifier,
     PinnedServerCertVerifier, SelfSignedIdentity,
 };
-use p2p_proto::SAFE_QUIC_MTU;
+use p2p_proto::{SAFE_QUIC_MAX_MTU, SAFE_QUIC_MTU};
 use parking_lot::RwLock;
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
-use quinn::congestion::BbrConfig;
 use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, RecvStream, SendStream, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::collections::{HashMap, HashSet};
@@ -101,9 +102,12 @@ impl NodeConfig {
     }
 }
 
-const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(30);
+const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(25);
+/// On Symmetric NATs, sequential external port counters drift as other apps open sockets.
+/// Refresh `last_port` with a single 1-RTT probe whenever the cached port is older than 4s.
+const SYMMETRIC_PORT_FRESH_TTL: Duration = Duration::from_secs(4);
 /// Short retry TTL when a configured IPv4 address probe failed (e.g. lossy high-RTT WAN),
-/// preventing a transient startup packet drop from poisoning P3 NAT punching for 30s.
+/// preventing a transient startup packet drop from poisoning P3 NAT punching for 25s.
 const FAILED_PROBE_CACHE_TTL: Duration = Duration::from_secs(2);
 
 struct CachedCandidates {
@@ -158,17 +162,62 @@ impl CandidateCache {
     }
 
     async fn get(&self) -> (Vec<Candidate>, NatMappingKind) {
-        if let Some(c) = self.state.read().as_ref() {
-            if c.is_fresh() {
-                return (c.candidates.clone(), c.nat_hint);
-            }
+        let fast_check = self.state.read().as_ref().map(|c| {
+            let needs_sym_refresh = c.nat_hint.is_symmetric()
+                && self.cfg.probe_v4_addr.is_some()
+                && c.refreshed_at.elapsed() >= SYMMETRIC_PORT_FRESH_TTL;
+            (c.is_fresh(), needs_sym_refresh, c.candidates.clone(), c.nat_hint)
+        });
+        if let Some((true, false, candidates, nat_hint)) = fast_check {
+            return (candidates, nat_hint);
         }
+
         let _guard = self.refresh_lock.lock().await;
-        if let Some(c) = self.state.read().as_ref() {
-            if c.is_fresh() {
-                return (c.candidates.clone(), c.nat_hint);
-            }
+        let sym_stale = self.state.read().as_ref().map(|c| {
+            let needs_sym_refresh = c.nat_hint.is_symmetric()
+                && self.cfg.probe_v4_addr.is_some()
+                && c.refreshed_at.elapsed() >= SYMMETRIC_PORT_FRESH_TTL;
+            (c.is_fresh(), needs_sym_refresh, c.candidates.clone(), c.nat_hint)
+        });
+        if let Some((true, false, candidates, nat_hint)) = sym_stale {
+            return (candidates, nat_hint);
         }
+        if let Some((true, true, mut candidates, mut nat_hint)) = sym_stale {
+            // Fast 1-RTT single-port refresh so SymmetricSequential gets a fresh last_port right
+            // before punching without wasting a full dual-port probe round!
+            if let Some(probe_v4) = self.cfg.probe_v4_addr {
+                if let Ok(fresh_addr) = self
+                    .mux
+                    .probe_public_address(probe_v4, Duration::from_millis(450))
+                    .await
+                {
+                    if let NatMappingKind::SymmetricSequential { stride, .. } = nat_hint {
+                        nat_hint = NatMappingKind::SymmetricSequential {
+                            stride,
+                            last_port: fresh_addr.port(),
+                        };
+                    }
+                    let fresh_cand = classify_reflexive_candidate(fresh_addr, &candidates);
+                    candidates.retain(|c| {
+                        !(c.addr.is_ipv4()
+                            && c.priority == p2p_proto::priority::PathPriority::UdpNatPunch)
+                    });
+                    if !candidates.iter().any(|c| c.addr == fresh_cand.addr) {
+                        candidates.push(fresh_cand);
+                    }
+                    candidates.sort_by_key(|c| c.priority);
+                    *self.state.write() = Some(CachedCandidates {
+                        candidates: candidates.clone(),
+                        nat_hint,
+                        probe_succeeded: true,
+                        refreshed_at: Instant::now(),
+                    });
+                    return (candidates, nat_hint);
+                }
+            }
+            return (candidates, nat_hint);
+        }
+
         let (candidates, nat_hint) =
             gather_all_candidates(&self.cfg, &self.mux, self.probe_v4_alt).await;
         let probe_succeeded =
@@ -256,17 +305,18 @@ impl P2pNode {
         )?;
 
         let mut mtu_disc = MtuDiscoveryConfig::default();
-        // 1350 + 48B RelayHeader = 1398 <= MAX_DATAGRAM_PAYLOAD (1400), safe across all P0..P5 tiers.
-        mtu_disc.upper_bound(1350);
+        // 1320 + 48B RelayHeader + 28B IPv4/UDP = 1396 <= 1400B VPN/TUN/PPPoE MTU across all P0..P5 tiers.
+        mtu_disc.upper_bound(SAFE_QUIC_MAX_MTU);
 
         let mut transport_cfg = TransportConfig::default();
         transport_cfg
-            .congestion_controller_factory(Arc::new(BbrConfig::default()))
+            .congestion_controller_factory(Arc::new(build_tuned_bbr_config()))
+            .initial_rtt(Duration::from_millis(80))
             .initial_mtu(SAFE_QUIC_MTU)
             .min_mtu(SAFE_QUIC_MTU)
             .mtu_discovery_config(Some(mtu_disc))
             .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
-            .keep_alive_interval(Some(Duration::from_secs(5)))
+            .keep_alive_interval(Some(Duration::from_secs(2)))
             .max_concurrent_uni_streams(VarInt::from_u32(256))
             .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
             .receive_window(VarInt::from_u32(8 * 1024 * 1024))
@@ -287,8 +337,11 @@ impl P2pNode {
             Arc::clone(&mux) as Arc<dyn quinn::AsyncUdpSocket>,
             Arc::new(quinn::TokioRuntime),
         )?;
+        // Explicitly mark MuxSocket owned by EndpointDriver before candidate warm-up starts
+        // so probe_public_address never races recv_from against EndpointDriver's reader waker!
+        mux.mark_endpoint_attached();
 
-        // Connect to signaling server over TLS
+        // Connect to signaling server over TLS 1.3 and register
         let verifier = match cfg.server_cert_fp {
             Some(fp) => PinnedServerCertVerifier::pinned(fp),
             None => PinnedServerCertVerifier::allow_any_self_signed(),
@@ -296,61 +349,14 @@ impl P2pNode {
         let sig_tls_cfg =
             build_tls13_client_config(verifier, None, vec![SERVER_CTRL_ALPN.to_vec()])?;
         let connector = TlsConnector::from(Arc::new(sig_tls_cfg));
-        let sig_timeout = cfg.connect_timeout;
-        let tcp = tokio::time::timeout(sig_timeout, TcpStream::connect(cfg.signal_addr))
-            .await
-            .map_err(|_| anyhow!("TCP connect to signaling {} timed out after {:?}", cfg.signal_addr, sig_timeout))?
-            .with_context(|| format!("connect signaling {}", cfg.signal_addr))?;
-        let _ = tcp.set_nodelay(true);
-        let tls_stream = tokio::time::timeout(
-            sig_timeout,
-            connector.connect(ServerName::try_from("p2p-server").unwrap(), tcp),
+        let (initial_tls_stream, server_probe_v4_addrs) = connect_and_register_signaling(
+            cfg.signal_addr,
+            &connector,
+            &cfg.peer_id,
+            identity.fingerprint,
+            cfg.connect_timeout,
         )
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "TLS 1.3 handshake with signaling {} timed out after {:?} (check server status, firewall, or local VPN/Clash TUN proxy)",
-                cfg.signal_addr,
-                sig_timeout
-            )
-        })?
-        .with_context(|| format!("TLS 1.3 handshake with signaling {} failed", cfg.signal_addr))?;
-        let (mut sig_reader, mut sig_writer) = tokio::io::split(tls_stream);
-
-        // Register peer
-        tokio::time::timeout(
-            sig_timeout,
-            write_signal_msg(
-                &mut sig_writer,
-                &SignalMessage::Register {
-                    peer_id: cfg.peer_id.clone(),
-                    cert_fp: identity.fingerprint,
-                },
-            ),
-        )
-        .await
-        .map_err(|_| anyhow!("sending Register to signaling timed out"))??;
-        let reg_reply = tokio::time::timeout(sig_timeout, read_signal_msg(&mut sig_reader))
-            .await
-            .map_err(|_| anyhow!("waiting for Registered reply from signaling timed out"))??;
-        let server_probe_v4_addrs = match reg_reply {
-            SignalMessage::Registered {
-                peer_id,
-                observed_ip,
-                probe_v4_addrs,
-                ..
-            } => {
-                info!(
-                    %peer_id,
-                    %observed_ip,
-                    ?probe_v4_addrs,
-                    fp = %identity.fingerprint,
-                    "registered with signaling server"
-                );
-                probe_v4_addrs
-            }
-            other => anyhow::bail!("unexpected register response: {other:?}"),
-        };
+        .await?;
 
         // Derive secondary IPv4 probe endpoint automatically when primary probe_v4_addr is configured,
         // giving zero-config dual-port NAT mapping & stride detection via the server's relay_udp port.
@@ -372,7 +378,6 @@ impl P2pNode {
         let (signal_tx, mut signal_out_rx) = mpsc::channel::<SignalMessage>(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let signal_rtt_ms = Arc::new(AtomicU32::new(40));
-        let first_hb_sent = Arc::new(parking_lot::Mutex::new(Some(Instant::now())));
         let session_shutdowns: Arc<RwLock<HashMap<SessionId, watch::Receiver<bool>>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let pending_connect: Arc<parking_lot::Mutex<Option<oneshot::Sender<Result<SignalMessage>>>>> =
@@ -386,8 +391,8 @@ impl P2pNode {
             probe_v4_alt,
         ));
 
-        // Background candidate warm-up + periodic refresh (30s) so connect() and IncomingSession
-        // get local + reflexive candidates in 0ms without blocking signaling or burning extra NAT ports.
+        // Background candidate warm-up + periodic refresh (25s) so connect() and IncomingSession
+        // get local + reflexive candidates with minimal latency without burning extra NAT ports.
         {
             let cache_bg = Arc::clone(&candidate_cache);
             let mut shut = shutdown_rx.clone();
@@ -412,203 +417,264 @@ impl P2pNode {
             });
         }
 
-        // Send an immediate Heartbeat right after Registered so both server and client learn
-        // the exact signaling RTT with zero extra latency during ConnectRequest.
-        let _ = signal_tx.try_send(SignalMessage::Heartbeat);
-
-        // Periodic signaling keepalive (20s) so long-idle Hosts don't get silently dropped by NATs.
-        {
-            let hb_tx = signal_tx.clone();
-            let mut shut = shutdown_rx.clone();
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(20));
-                ticker.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = shut.changed() => {
-                            if *shut.borrow() { break; }
-                        }
-                        _ = ticker.tick() => {
-                            if hb_tx.send(SignalMessage::Heartbeat).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        // Signaling writer pump
-        {
-            let mut shut = shutdown_rx.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = shut.changed() => {
-                            if *shut.borrow() { break; }
-                        }
-                        msg = signal_out_rx.recv() => {
-                            let Some(msg) = msg else { break; };
-                            if write_signal_msg(&mut sig_writer, &msg).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        // Signaling reader pump
+        // Unified resilient signaling supervisor: handles read/write, ongoing heartbeat RTT EWMA,
+        // half-open TCP liveness watchdog (50s), fail-fast pending_connect, and automatic reconnect.
         {
             let cfg_clone = cfg.clone();
+            let cert_fp = identity.fingerprint;
             let mux_clone = Arc::clone(&mux);
             let pm_clone = Arc::clone(&path_manager);
             let cache_clone = Arc::clone(&candidate_cache);
             let allowed_fps = Arc::clone(&allowed_client_fps);
             let signal_tx_clone = signal_tx.clone();
             let signal_rtt_clone = Arc::clone(&signal_rtt_ms);
-            let first_hb_clone = Arc::clone(&first_hb_sent);
             let sess_shuts_clone = Arc::clone(&session_shutdowns);
             let pending_conn = Arc::clone(&pending_connect);
             let pending_inc = Arc::clone(&pending_incoming);
             let mut shut = shutdown_rx.clone();
             tokio::spawn(async move {
+                let mut active_stream = Some(initial_tls_stream);
+                let mut backoff = Duration::from_millis(500);
+                let mut has_rtt_sample = false;
+
                 loop {
-                    tokio::select! {
-                        _ = shut.changed() => {
-                            if *shut.borrow() { break; }
+                    if *shut.borrow() {
+                        break;
+                    }
+                    let tls_stream = match active_stream.take() {
+                        Some(s) => s,
+                        None => {
+                            tokio::select! {
+                                _ = shut.wait_for(|v| *v) => break,
+                                _ = tokio::time::sleep(backoff) => {}
+                            }
+                            if *shut.borrow() {
+                                break;
+                            }
+                            match connect_and_register_signaling(
+                                cfg_clone.signal_addr,
+                                &connector,
+                                &cfg_clone.peer_id,
+                                cert_fp,
+                                cfg_clone.connect_timeout.min(Duration::from_secs(8)),
+                            )
+                            .await
+                            {
+                                Ok((s, _)) => {
+                                    info!(peer = %cfg_clone.peer_id, "reconnected to signaling server");
+                                    backoff = Duration::from_millis(500);
+                                    s
+                                }
+                                Err(err) => {
+                                    warn!(peer = %cfg_clone.peer_id, %err, backoff_ms = backoff.as_millis(), "signaling reconnect failed; retrying");
+                                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                                    continue;
+                                }
+                            }
                         }
-                        res = read_signal_msg(&mut sig_reader) => {
-                            let Ok(msg) = res else { break; };
-                            match msg {
-                                SignalMessage::IncomingSession {
-                                    session_id,
-                                    from_peer_id,
-                                    peer_cert_fp,
-                                    session_key_hex,
-                                    peer_candidates,
-                                    relay_grant,
-                                    peer_nat_hint,
-                                    responder_punch_delay_ms,
-                                } => {
-                                    let Ok(session_key) = SessionKey::from_hex(&session_key_hex) else {
-                                        continue;
-                                    };
-                                    let Ok(relay_rt) = relay_runtime_from_grant(&relay_grant) else {
-                                        continue;
-                                    };
-                                    // Handle IncomingSession asynchronously off the signaling reader task
-                                    // using the background-warmed CandidateCache so signaling never stalls.
-                                    let cfg_t = cfg_clone.clone();
-                                    let mux_t = Arc::clone(&mux_clone);
-                                    let pm_t = Arc::clone(&pm_clone);
-                                    let cache_t = Arc::clone(&cache_clone);
-                                    let allowed_t = Arc::clone(&allowed_fps);
-                                    let sig_tx_t = signal_tx_clone.clone();
-                                    let rtt_t = Arc::clone(&signal_rtt_clone);
-                                    let sh_t = Arc::clone(&sess_shuts_clone);
-                                    let pinc_t = Arc::clone(&pending_inc);
-                                    tokio::spawn(async move {
-                                        let (local_cands, local_nat) = cache_t.get().await;
-                                        allowed_t.write().insert(peer_cert_fp);
+                    };
 
-                                        let reg = pm_t.register_session(
-                                            session_id,
-                                            session_key,
-                                            false,
-                                            local_nat,
-                                            peer_nat_hint,
-                                            &peer_candidates,
-                                            &local_cands,
-                                            relay_rt,
-                                        );
-                                        let (p_shut_tx, p_shut_rx) = watch::channel(false);
-                                        sh_t.write().insert(session_id, p_shut_rx.clone());
-                                        pinc_t.write().insert(
-                                            reg.virtual_addr.port(),
-                                            PendingIncoming {
+                    let (mut sig_reader, mut sig_writer) = tokio::io::split(tls_stream);
+                    // Send an immediate Heartbeat on connect/reconnect to measure signaling RTT.
+                    let mut last_hb_sent = Some(Instant::now());
+                    if write_signal_msg(&mut sig_writer, &SignalMessage::Heartbeat)
+                        .await
+                        .is_err()
+                    {
+                        if let Some(waiter) = pending_conn.lock().take() {
+                            let _ = waiter.send(Err(anyhow!("signaling connection lost")));
+                        }
+                        continue;
+                    }
+                    let mut last_rx = Instant::now();
+                    let mut hb_ticker = tokio::time::interval(Duration::from_secs(20));
+                    hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    hb_ticker.tick().await;
+
+                    loop {
+                        tokio::select! {
+                            _ = shut.changed() => {
+                                if *shut.borrow() {
+                                    return;
+                                }
+                            }
+                            _ = hb_ticker.tick() => {
+                                if last_rx.elapsed() > Duration::from_secs(50) {
+                                    warn!(peer = %cfg_clone.peer_id, "signaling heartbeat watchdog expired; reconnecting");
+                                    break;
+                                }
+                                last_hb_sent = Some(Instant::now());
+                                if write_signal_msg(&mut sig_writer, &SignalMessage::Heartbeat)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            out_msg = signal_out_rx.recv() => {
+                                let Some(out_msg) = out_msg else {
+                                    return;
+                                };
+                                if matches!(out_msg, SignalMessage::Heartbeat) {
+                                    last_hb_sent = Some(Instant::now());
+                                }
+                                if write_signal_msg(&mut sig_writer, &out_msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                            res = read_signal_msg(&mut sig_reader) => {
+                                let Ok(msg) = res else {
+                                    debug!(peer = %cfg_clone.peer_id, "signaling stream closed; will reconnect");
+                                    break;
+                                };
+                                last_rx = Instant::now();
+                                match msg {
+                                    SignalMessage::IncomingSession {
+                                        session_id,
+                                        from_peer_id,
+                                        peer_cert_fp,
+                                        session_key_hex,
+                                        peer_candidates,
+                                        relay_grant,
+                                        peer_nat_hint,
+                                        responder_punch_delay_ms,
+                                    } => {
+                                        let Ok(session_key) = SessionKey::from_hex(&session_key_hex) else {
+                                            continue;
+                                        };
+                                        let Ok(relay_rt) = relay_runtime_from_grant(&relay_grant) else {
+                                            continue;
+                                        };
+                                        let cfg_t = cfg_clone.clone();
+                                        let mux_t = Arc::clone(&mux_clone);
+                                        let pm_t = Arc::clone(&pm_clone);
+                                        let cache_t = Arc::clone(&cache_clone);
+                                        let allowed_t = Arc::clone(&allowed_fps);
+                                        let sig_tx_t = signal_tx_clone.clone();
+                                        let rtt_t = Arc::clone(&signal_rtt_clone);
+                                        let sh_t = Arc::clone(&sess_shuts_clone);
+                                        let pinc_t = Arc::clone(&pending_inc);
+                                        tokio::spawn(async move {
+                                            let (local_cands, local_nat) = cache_t.get().await;
+                                            allowed_t.write().insert(peer_cert_fp);
+
+                                            let reg = pm_t.register_session(
                                                 session_id,
-                                                from_peer_id,
-                                                event_tx: reg.event_tx,
-                                                prober_shutdown: p_shut_tx,
-                                            },
-                                        );
-
-                                        // Reply SessionAccept first, then delay Responder by server-computed
-                                        // half-RTT compensation so Initiator and Responder fire simultaneously!
-                                        let _ = sig_tx_t
-                                            .send(SignalMessage::SessionAccept {
-                                                session_id,
-                                                candidates: local_cands,
-                                                nat_hint: local_nat,
-                                            })
-                                            .await;
-
-                                        spawn_session_prober(
-                                            Arc::clone(&mux_t),
-                                            Arc::clone(&pm_t),
-                                            session_id,
-                                            relay_grant.relay_tls_cert_fp.or(cfg_t.server_cert_fp),
-                                            Duration::from_millis(responder_punch_delay_ms as u64),
-                                            cfg_t.p5_launch_delay,
-                                            cfg_t.p5_reclaim_delay,
-                                            sig_tx_t,
-                                            rtt_t.load(Ordering::Relaxed),
-                                            reg.probe_wakeup,
-                                            p_shut_rx,
-                                        );
-                                    });
-                                }
-                                SignalMessage::SessionReady { .. } | SignalMessage::Error { .. } => {
-                                    if let Some(waiter) = pending_conn.lock().take() {
-                                        let _ = waiter.send(Ok(msg));
-                                    }
-                                }
-                                SignalMessage::CandidateTrickle {
-                                    session_id,
-                                    candidate,
-                                    nat_hint,
-                                } => {
-                                    pm_clone.add_trickle_candidate(session_id, candidate, nat_hint);
-                                }
-                                SignalMessage::PunchSync {
-                                    session_id,
-                                    round,
-                                    mode,
-                                    ..
-                                } => {
-                                    match mode {
-                                        PunchSyncMode::Birthday {
-                                            cone_addr,
-                                            sym_sockets,
-                                            ..
-                                        } => {
-                                            if let Some(sess_shut) =
-                                                sess_shuts_clone.read().get(&session_id).cloned()
-                                            {
-                                                debug!(?session_id, round, %cone_addr, sym_sockets, "received Birthday PunchSync");
-                                                spawn_symmetric_birthday_round(
-                                                    Arc::clone(&mux_clone),
-                                                    Arc::clone(&pm_clone),
+                                                session_key,
+                                                false,
+                                                local_nat,
+                                                peer_nat_hint,
+                                                &peer_candidates,
+                                                &local_cands,
+                                                relay_rt,
+                                            );
+                                            let (p_shut_tx, p_shut_rx) = watch::channel(false);
+                                            sh_t.write().insert(session_id, p_shut_rx.clone());
+                                            pinc_t.write().insert(
+                                                reg.virtual_addr.port(),
+                                                PendingIncoming {
                                                     session_id,
-                                                    cone_addr,
-                                                    sym_sockets,
-                                                    sess_shut,
-                                                );
+                                                    from_peer_id,
+                                                    event_tx: reg.event_tx,
+                                                    prober_shutdown: p_shut_tx,
+                                                },
+                                            );
+
+                                            // Reply SessionAccept first, then delay Responder by server-computed
+                                            // half-RTT compensation so Initiator and Responder fire simultaneously!
+                                            let _ = sig_tx_t
+                                                .send(SignalMessage::SessionAccept {
+                                                    session_id,
+                                                    candidates: local_cands,
+                                                    nat_hint: local_nat,
+                                                })
+                                                .await;
+
+                                            spawn_session_prober(
+                                                Arc::clone(&mux_t),
+                                                Arc::clone(&pm_t),
+                                                session_id,
+                                                relay_grant.relay_tls_cert_fp.or(cfg_t.server_cert_fp),
+                                                Duration::from_millis(responder_punch_delay_ms as u64),
+                                                cfg_t.p5_launch_delay,
+                                                cfg_t.p5_reclaim_delay,
+                                                sig_tx_t,
+                                                rtt_t.load(Ordering::Relaxed),
+                                                reg.probe_wakeup,
+                                                p_shut_rx,
+                                            );
+                                        });
+                                    }
+                                    SignalMessage::SessionReady { .. } | SignalMessage::Error { .. } => {
+                                        if let Some(waiter) = pending_conn.lock().take() {
+                                            let _ = waiter.send(Ok(msg));
+                                        }
+                                    }
+                                    SignalMessage::CandidateTrickle {
+                                        session_id,
+                                        candidate,
+                                        nat_hint,
+                                    } => {
+                                        pm_clone.add_trickle_candidate(session_id, candidate, nat_hint);
+                                    }
+                                    SignalMessage::PunchSync {
+                                        session_id,
+                                        round,
+                                        mode,
+                                        delay_ms,
+                                    } => {
+                                        match mode {
+                                            PunchSyncMode::Birthday {
+                                                cone_addr,
+                                                sym_sockets,
+                                                ..
+                                            } => {
+                                                if let Some(sess_shut) =
+                                                    sess_shuts_clone.read().get(&session_id).cloned()
+                                                {
+                                                    debug!(?session_id, round, %cone_addr, sym_sockets, delay_ms, "received Birthday PunchSync");
+                                                    let mux_b = Arc::clone(&mux_clone);
+                                                    let pm_b = Arc::clone(&pm_clone);
+                                                    tokio::spawn(async move {
+                                                        if delay_ms > 0 {
+                                                            tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
+                                                        }
+                                                        spawn_symmetric_birthday_round(
+                                                            mux_b,
+                                                            pm_b,
+                                                            session_id,
+                                                            cone_addr,
+                                                            sym_sockets,
+                                                            sess_shut,
+                                                        );
+                                                    });
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                SignalMessage::HeartbeatAck => {
-                                    if let Some(sent_at) = first_hb_clone.lock().take() {
-                                        let rtt = sent_at.elapsed().as_millis().min(2000) as u32;
-                                        signal_rtt_clone.store(rtt, Ordering::Relaxed);
-                                        debug!(signal_rtt_ms = rtt, "measured client signaling RTT");
+                                    SignalMessage::HeartbeatAck => {
+                                        if let Some(sent_at) = last_hb_sent.take() {
+                                            let sample = sent_at.elapsed().as_millis().min(2000) as u32;
+                                            let smoothed = if has_rtt_sample {
+                                                let prev = signal_rtt_clone.load(Ordering::Relaxed);
+                                                (prev.saturating_mul(3) + sample) / 4
+                                            } else {
+                                                has_rtt_sample = true;
+                                                sample
+                                            };
+                                            signal_rtt_clone.store(smoothed, Ordering::Relaxed);
+                                            debug!(sample_ms = sample, smoothed_ms = smoothed, "measured client signaling RTT");
+                                        }
                                     }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
+                    }
+
+                    // Connection broke: fail any in-flight connect() waiter immediately rather than timing out.
+                    if let Some(waiter) = pending_conn.lock().take() {
+                        let _ = waiter.send(Err(anyhow!("signaling connection lost")));
                     }
                 }
             });
@@ -850,18 +916,28 @@ impl P2pNode {
         )?;
 
         let mut mtu_disc = MtuDiscoveryConfig::default();
-        // 1350 + 48B RelayHeader = 1398 <= MAX_DATAGRAM_PAYLOAD (1400), safe across all P0..P5 tiers.
-        mtu_disc.upper_bound(1350);
+        // 1320 + 48B RelayHeader + 28B IPv4/UDP = 1396 <= 1400B VPN/TUN/PPPoE MTU across all P0..P5 tiers.
+        mtu_disc.upper_bound(SAFE_QUIC_MAX_MTU);
+
+        // Seed Quinn's initial_rtt directly from our verified PunchPing/PunchPong RTT measurement!
+        let measured_initial_rtt = self
+            .path_manager
+            .active_path_snapshot(session_id)
+            .and_then(|p| p.rtt_ms)
+            .filter(|r| *r > 0.0 && r.is_finite())
+            .map(|r| Duration::from_millis((r.round() as u64).clamp(20, 400)))
+            .unwrap_or(Duration::from_millis(80));
 
         let bbr_factory = Arc::new(PathAwareBbrFactory::new(Arc::clone(&reg.migration_epoch)));
         let mut transport_cfg = TransportConfig::default();
         transport_cfg
             .congestion_controller_factory(bbr_factory)
+            .initial_rtt(measured_initial_rtt)
             .initial_mtu(SAFE_QUIC_MTU)
             .min_mtu(SAFE_QUIC_MTU)
             .mtu_discovery_config(Some(mtu_disc))
             .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
-            .keep_alive_interval(Some(Duration::from_secs(5)))
+            .keep_alive_interval(Some(Duration::from_secs(2)))
             .max_concurrent_uni_streams(VarInt::from_u32(256))
             .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
             .receive_window(VarInt::from_u32(8 * 1024 * 1024))
@@ -1032,6 +1108,7 @@ impl P2pSession {
 
     pub fn close(&self) {
         let _ = self.prober_shutdown.send(true);
+        self.mux.send_path_close(self.session_id);
         self.connection.close(0u32.into(), b"session closed");
         self.session_shutdowns.write().remove(&self.session_id);
         self.mux.detach_session_direct_transport(self.session_id);
@@ -1046,6 +1123,69 @@ impl Drop for P2pSession {
         self.mux.detach_session_direct_transport(self.session_id);
         self.path_manager.unregister_session(self.session_id);
     }
+}
+
+async fn connect_and_register_signaling(
+    signal_addr: SocketAddr,
+    connector: &TlsConnector,
+    peer_id: &str,
+    cert_fp: CertFingerprint,
+    sig_timeout: Duration,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Vec<SocketAddr>)> {
+    let tcp = tokio::time::timeout(sig_timeout, TcpStream::connect(signal_addr))
+        .await
+        .map_err(|_| {
+            anyhow!("TCP connect to signaling {signal_addr} timed out after {sig_timeout:?}")
+        })?
+        .with_context(|| format!("connect signaling {signal_addr}"))?;
+    let _ = tcp.set_nodelay(true);
+    let mut tls_stream = tokio::time::timeout(
+        sig_timeout,
+        connector.connect(ServerName::try_from("p2p-server").unwrap(), tcp),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "TLS 1.3 handshake with signaling {signal_addr} timed out after {sig_timeout:?} (check server status, firewall, or local VPN/Clash TUN proxy)"
+        )
+    })?
+    .with_context(|| format!("TLS 1.3 handshake with signaling {signal_addr} failed"))?;
+
+    tokio::time::timeout(
+        sig_timeout,
+        write_signal_msg(
+            &mut tls_stream,
+            &SignalMessage::Register {
+                peer_id: peer_id.to_string(),
+                cert_fp,
+            },
+        ),
+    )
+    .await
+    .map_err(|_| anyhow!("sending Register to signaling timed out"))??;
+
+    let reg_reply = tokio::time::timeout(sig_timeout, read_signal_msg(&mut tls_stream))
+        .await
+        .map_err(|_| anyhow!("waiting for Registered reply from signaling timed out"))??;
+    let server_probe_v4_addrs = match reg_reply {
+        SignalMessage::Registered {
+            peer_id,
+            observed_ip,
+            probe_v4_addrs,
+            ..
+        } => {
+            info!(
+                %peer_id,
+                %observed_ip,
+                ?probe_v4_addrs,
+                fp = %cert_fp,
+                "registered with signaling server"
+            );
+            probe_v4_addrs
+        }
+        other => anyhow::bail!("unexpected register response: {other:?}"),
+    };
+    Ok((tls_stream, server_probe_v4_addrs))
 }
 
 fn relay_runtime_from_grant(grant: &RelayGrant) -> Result<RelayRuntime> {
@@ -1075,11 +1215,10 @@ async fn gather_all_candidates(
     }
     cands.extend(cfg.extra_candidates.iter().cloned());
 
-    // Probe IPv4 (dual-port for NAT mapping/stride classification) and IPv6 in parallel!
-    // Use an 1800ms budget so high-RTT (500ms+) / lossy WAN probe servers reliably succeed.
+    // Probe IPv4 (dual-port with parallel secondary fallback) and IPv6 concurrently.
     let v4_fut = async {
         if let Some(probe_v4) = cfg.probe_v4_addr {
-            mux.probe_dual_port_v4(probe_v4, probe_v4_alt, Duration::from_millis(1800))
+            mux.probe_dual_port_v4(probe_v4, probe_v4_alt, Duration::from_millis(1200))
                 .await
         } else {
             (None, NatMappingKind::Unknown)
@@ -1087,7 +1226,7 @@ async fn gather_all_candidates(
     };
     let v6_fut = async {
         if let Some(probe_v6) = cfg.probe_v6_addr {
-            mux.probe_public_address(probe_v6, Duration::from_millis(1500))
+            mux.probe_public_address(probe_v6, Duration::from_millis(1000))
                 .await
                 .ok()
         } else {

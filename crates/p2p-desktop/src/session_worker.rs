@@ -708,16 +708,42 @@ async fn run_client(
         }
     });
 
-    // 5. Periodic NetProbe + active path telemetry updater
+    // 5. Periodic NetProbe + live PathEvent & active path telemetry updater
     let probe_remote = Arc::clone(&remote);
     let shared_probe = Arc::clone(&shared);
     let wake_probe = Arc::clone(&wake_ui);
     let mut probe_shut = shutdown_rx.clone();
+    let mut path_evts = remote.subscribe_path_events();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 _ = probe_shut.changed() => { if *probe_shut.borrow() { break; } }
+                Ok(evt) = path_evts.recv() => {
+                    match evt {
+                        p2p_core::PathEvent::Switched { from, to, rtt_ms, .. } => {
+                            *shared_probe.active_path_summary.lock() =
+                                format!("{} ({:?})", to.0.short_code(), to.1);
+                            shared_probe.push_log(format!(
+                                "[Path] switched {} -> {} ({:?}, rtt={:.1}ms)",
+                                from.map(|f| f.0.short_code()).unwrap_or("none"),
+                                to.0.short_code(),
+                                to.1,
+                                rtt_ms.unwrap_or(0.0)
+                            ));
+                            wake_probe();
+                        }
+                        p2p_core::PathEvent::Degraded { priority, route, .. } => {
+                            shared_probe.push_log(format!(
+                                "[Path] degraded {} ({:?})",
+                                priority.short_code(),
+                                route
+                            ));
+                            wake_probe();
+                        }
+                        _ => {}
+                    }
+                }
                 _ = interval.tick() => {
                     if let Some(p) = probe_remote.active_path() {
                         *shared_probe.active_path_summary.lock() = format!(
@@ -907,8 +933,29 @@ async fn run_host(
                         match send_res {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
-                                warn!(%err, "host video stream write failed");
-                                break;
+                                // Only terminate the video writer if the QUIC connection itself closed.
+                                // A single-stream Stopped/Reset error should reset the GOP stream & recover!
+                                if stream_remote.session().connection().close_reason().is_some() {
+                                    warn!(%err, "host video stream write failed (connection closed)");
+                                    break;
+                                }
+                                warn!(%err, "host video stream interrupted; resetting GOP stream and requesting IDR");
+                                stream_remote.reset_video_stream().await;
+                                while let Ok(queued) = vrx.try_recv() {
+                                    if queued.is_keyframe {
+                                        let _ = stream_remote
+                                            .send_video_frame_stream(
+                                                queued.frame_id,
+                                                queued.pts_us,
+                                                queued.codec,
+                                                queued.is_keyframe,
+                                                queued.data,
+                                            )
+                                            .await;
+                                        break;
+                                    }
+                                }
+                                stream_kf.store(true, Ordering::Relaxed);
                             }
                             Err(_) => {
                                 warn!(
@@ -918,6 +965,12 @@ async fn run_host(
                                 );
                                 stream_stalls_tx.fetch_add(1, Ordering::Relaxed);
                                 stream_remote.reset_video_stream().await;
+                                // Drain stale old-GOP P-frames so the new uni-stream starts cleanly on an IDR.
+                                while let Ok(queued) = vrx.try_recv() {
+                                    if queued.is_keyframe {
+                                        break;
+                                    }
+                                }
                                 stream_kf.store(true, Ordering::Relaxed);
                             }
                         }

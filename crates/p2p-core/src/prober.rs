@@ -52,11 +52,17 @@ pub fn spawn_session_prober(
         // Scale initial rapid punch burst with signaling RTT so high-RTT WAN peers
         // stay in rapid simultaneous-open mode across at least 2 full signaling RTTs.
         let rapid_ticks: u64 = (((signal_rtt_ms as u64) * 2 + 600) / 40).clamp(15, 45);
+        // Scale P5 on-demand launch delay with signaling RTT so high-RTT WAN peers don't waste a
+        // P5 TCP/TLS socket before P0..P4 have had 3 RTTs to verify.
+        let effective_p5_delay =
+            p5_launch_delay.max(Duration::from_millis((signal_rtt_ms as u64).saturating_mul(3).min(2000)));
         let mut predictive_cursor: usize = 0;
         let mut last_pred_version: u64 = u64::MAX;
+        let mut last_burst_seq: u64 = path_manager.rapid_burst_seq(session_id);
+        let mut reburst_ticks_left: u64 = 0;
         let mut birthday_rounds_sent: u32 = 0;
         let mut p5_shutdown_tx: Option<watch::Sender<bool>> = None;
-        let mut direct_stable_since: Option<Instant> = None;
+        let mut non_tcp_stable_since: Option<Instant> = None;
         let mut ever_verified_non_tcp = false;
 
         loop {
@@ -80,12 +86,12 @@ pub fn spawn_session_prober(
             }
 
             // On-demand P5 TCP/TLS Relay management:
-            // 1. Delay startup by p5_launch_delay (default 400ms) so P0..P4 direct/UDP paths never waste a server TCP/TLS socket.
-            // 2. If P0..P4 fail to verify by p5_launch_delay, OR later all die mid-session, spin up P5 immediately.
-            // 3. Once a direct path (P0..P3) stays continuously active for p5_reclaim_delay (default 10s), close & reclaim P5.
+            // 1. Delay startup by effective_p5_delay (RTT-scaled) so P0..P4 paths never waste a server TCP/TLS socket.
+            // 2. If P0..P4 fail to verify by effective_p5_delay, OR later all die mid-session, spin up P5 immediately.
+            // 3. Once ANY strictly higher tier (P0..P4) stays continuously active for p5_reclaim_delay, close & reclaim P5.
             if let Some(tcp_addr) = relay.relay_tcp_addr {
                 let elapsed = start.elapsed();
-                let need_p5 = (!non_tcp_healthy && elapsed >= p5_launch_delay)
+                let need_p5 = (!non_tcp_healthy && elapsed >= effective_p5_delay)
                     || (ever_verified_non_tcp && !non_tcp_healthy);
                 if need_p5 && p5_shutdown_tx.is_none() {
                     let (tx, rx) = watch::channel(false);
@@ -108,20 +114,20 @@ pub fn spawn_session_prober(
                     p5_shutdown_tx = Some(tx);
                 }
 
-                if path_manager.active_is_direct(session_id) {
-                    let since = *direct_stable_since.get_or_insert_with(Instant::now);
+                if path_manager.active_is_non_tcp(session_id) {
+                    let since = *non_tcp_stable_since.get_or_insert_with(Instant::now);
                     if p5_shutdown_tx.is_some() && since.elapsed() >= p5_reclaim_delay {
                         info!(
                             ?session_id,
                             stable_ms = since.elapsed().as_millis(),
-                            "reclaiming idle P5 TCP/TLS relay tunnel after direct path stabilized"
+                            "reclaiming idle P5 TCP/TLS relay tunnel after higher-tier path stabilized"
                         );
                         if let Some(tx) = p5_shutdown_tx.take() {
                             let _ = tx.send(true);
                         }
                     }
                 } else {
-                    direct_stable_since = None;
+                    non_tcp_stable_since = None;
                 }
             }
 
@@ -145,6 +151,15 @@ pub fn spawn_session_prober(
                 predictive_cursor = 0;
                 last_pred_version = pred_version;
             }
+            let cur_burst_seq = path_manager.rapid_burst_seq(session_id);
+            if cur_burst_seq != last_burst_seq {
+                last_burst_seq = cur_burst_seq;
+                reburst_ticks_left = 12;
+            }
+            let in_reburst = reburst_ticks_left > 0;
+            if in_reburst {
+                reburst_ticks_left -= 1;
+            }
 
             // Probe candidate paths in parallel (Direct paths BEFORE Relay Bind on tick 0
             // so Symmetric NATs allocate their cleanest initial port to direct P3 first).
@@ -156,6 +171,9 @@ pub fn spawn_session_prober(
                 }
 
                 let should_send = if tick_count < rapid_ticks {
+                    true
+                } else if in_reburst && priority.is_direct() {
+                    // Immediate rapid re-punch burst after mid-session CandidateTrickle or direct loss!
                     true
                 } else {
                     match state {
@@ -199,9 +217,9 @@ pub fn spawn_session_prober(
                 }
             }
 
-            // Keep P4 UDP Relay bound (rapid at startup, then every ~1s)
+            // Keep P4 UDP Relay bound (rapid until bound, then every ~2s to keep NAT pinhole warm)
             if let Some(udp_relay) = relay.relay_udp_addr {
-                if !relay.udp_bound || tick_count % 4 == 0 {
+                if !relay.udp_bound || tick_count % 8 == 0 {
                     let bind_hdr = RelayHeader {
                         kind: RelayKind::Bind,
                         flags: 0,
@@ -251,7 +269,8 @@ pub fn spawn_session_prober(
                 _ => false,
             };
             if should_trigger_birthday {
-                if let Some(plan) = path_manager.birthday_plan(session_id) {
+                // Allow Unknown-local -> SymmetricRandom fallback after 600ms (e.g. secondary probe dropped on lossy WAN).
+                if let Some(plan) = path_manager.birthday_plan_with_fallback(session_id, elapsed_ms >= 600) {
                     birthday_rounds_sent += 1;
                     let round = birthday_rounds_sent;
                     let (port_min, port_max, cone_probes) = if round == 1 {
@@ -306,6 +325,9 @@ pub fn spawn_session_prober(
             let interval = if tick_count < rapid_ticks {
                 // Rapid initial simultaneous-open hole-punch burst
                 Duration::from_millis(40)
+            } else if reburst_ticks_left > 0 {
+                // Rapid mid-session re-punch burst after CandidateTrickle or NAT rebind
+                Duration::from_millis(50)
             } else {
                 Duration::from_millis(250)
             };
@@ -384,8 +406,8 @@ fn spawn_cone_birthday_spray(
                     nonce,
                     timestamp_ms: 0,
                 };
-                let bytes = ping.encode_signed(&session_key).to_vec();
-                if mux.send_udp_raw(SocketAddr::new(sym_ip, port), bytes) {
+                let bytes = ping.encode_signed(&session_key);
+                if mux.send_udp_raw_slice(SocketAddr::new(sym_ip, port), &bytes) {
                     path_manager.record_predictive_ping(session_id, nonce);
                 }
             }
@@ -452,8 +474,10 @@ pub fn spawn_symmetric_birthday_round(
                 nonce,
                 timestamp_ms: 0,
             };
-            let bytes = ping.encode_signed(&session_key).to_vec();
-            let _ = sock.send_to(&bytes, cone_addr).await;
+            let bytes = ping.encode_signed(&session_key);
+            if sock.send_to(&bytes, cone_addr).await.is_ok() {
+                path_manager.record_predictive_ping(session_id, nonce);
+            }
 
             // Spawn short-lived listener for this ephemeral socket; drops immediately upon win or timeout.
             let mux_c = Arc::clone(&mux);

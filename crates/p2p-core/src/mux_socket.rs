@@ -23,7 +23,7 @@ use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
@@ -36,7 +36,9 @@ use tracing::{debug, trace, warn};
 const RING_SLOTS: usize = 512;
 const RING_SLOT_INIT_CAP: usize = 1600;
 const P5_CHANNEL_CAPACITY: usize = 512;
-const MAX_TLS_BATCH_BYTES: usize = 16 * 1024;
+/// Coalesce up to 32 KiB (~24+ full QUIC frames >> MAX_GSO_BURST_SEGMENTS) per P5 TLS write batch
+/// so a single writer drain always frees enough channel capacity for the next atomic GSO Transmit.
+const MAX_TLS_BATCH_BYTES: usize = 32 * 1024;
 
 const BP_V4: u8 = 1 << 0;
 const BP_V6: u8 = 1 << 1;
@@ -159,16 +161,19 @@ pub struct MuxSocket {
     v4_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     v6_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     has_session_direct: AtomicBool,
+    /// Monotonic generation bumped whenever a Birthday ephemeral socket is promoted to prevent
+    /// lost-wakeup races between `attach_session_direct_transport` and `poll_recv`.
+    promoted_gen: AtomicU64,
     session_direct_transports: ArcSwap<Vec<SessionDirectEntry>>,
     /// Fast atomic count of queued packets in `inbound_ring` so direct-poll RX skips locking when 0.
     ring_len: AtomicUsize,
     inbound_ring: Mutex<FixedQuicRing>,
-    /// Set true once Quinn's Endpoint driver starts polling `poll_recv`.
+    /// Set true once Quinn's Endpoint owns `poll_recv` so standalone probe loops never race its waker.
     endpoint_polling: AtomicBool,
     /// Bitmask of transports that most recently returned `WouldBlock` in `try_send`.
     backpressure_mask: AtomicU8,
-    /// Waker registered by `MuxPoller` when waiting on `BP_TCP` or `BP_SIM` channel capacity.
-    tx_backpressure_waker: Mutex<Option<Waker>>,
+    /// Wakers registered by one or more `MuxPoller` instances waiting on `BP_TCP` or `BP_SIM`.
+    tx_backpressure_wakers: Mutex<Vec<Waker>>,
     pending_probes: Mutex<HashMap<u64, oneshot::Sender<SocketAddr>>>,
     path_manager: Arc<PathManager>,
     shutdown_tx: watch::Sender<bool>,
@@ -226,12 +231,13 @@ impl MuxSocket {
             v4_tx,
             v6_tx,
             has_session_direct: AtomicBool::new(false),
+            promoted_gen: AtomicU64::new(0),
             session_direct_transports: ArcSwap::from_pointee(Vec::new()),
             ring_len: AtomicUsize::new(0),
             inbound_ring: Mutex::new(FixedQuicRing::new(RING_SLOTS)),
             endpoint_polling: AtomicBool::new(false),
             backpressure_mask: AtomicU8::new(0),
-            tx_backpressure_waker: Mutex::new(None),
+            tx_backpressure_wakers: Mutex::new(Vec::new()),
             pending_probes: Mutex::new(HashMap::new()),
             path_manager,
             shutdown_tx,
@@ -348,6 +354,13 @@ impl MuxSocket {
         &self.path_manager
     }
 
+    /// Marks this `MuxSocket` as attached to a live Quinn `Endpoint`, preventing
+    /// `probe_public_address` from concurrently calling `recv_from` on the same OS socket
+    /// (which would clobber Tokio's single reader waker slot owned by `EndpointDriver`).
+    pub fn mark_endpoint_attached(&self) {
+        self.endpoint_polling.store(true, Ordering::Release);
+    }
+
     /// Spawns a fresh ephemeral IPv4 UDP socket behind the same OS/simulated NAT box
     /// (used by Birthday Paradox multi-socket NAT hole punching).
     pub async fn spawn_ephemeral_v4(&self) -> io::Result<Option<Arc<dyn UdpTransport>>> {
@@ -387,6 +400,7 @@ impl MuxSocket {
             next
         });
         self.has_session_direct.store(true, Ordering::Release);
+        self.promoted_gen.fetch_add(1, Ordering::AcqRel);
 
         if is_direct {
             // Wake Quinn's poll_recv so it registers readiness on the newly promoted OS socket!
@@ -487,7 +501,8 @@ impl MuxSocket {
     fn clear_backpressure(&self, bits: u8) {
         let prev = self.backpressure_mask.fetch_and(!bits, Ordering::AcqRel);
         if (prev & bits) != 0 {
-            if let Some(w) = self.tx_backpressure_waker.lock().take() {
+            let wakers: Vec<Waker> = std::mem::take(&mut *self.tx_backpressure_wakers.lock());
+            for w in wakers {
                 w.wake();
             }
         }
@@ -583,11 +598,13 @@ impl MuxSocket {
 
         let req = AddressProbePacket::Request { tx_id }.encode();
         let mut rx = rx;
-        let total_ms = timeout.as_millis().max(240) as u64;
+        // Fast exponential retry schedule so a single dropped probe on a 50ms WAN recovers
+        // in ~200ms while still giving high-RTT (400ms+) links full budget on later slices.
         let attempt_slices = [
-            Duration::from_millis((total_ms * 28 / 100).max(80)),
-            Duration::from_millis((total_ms * 34 / 100).max(80)),
-            Duration::from_millis((total_ms * 38 / 100).max(80)),
+            Duration::from_millis(150),
+            Duration::from_millis(250),
+            Duration::from_millis(450),
+            timeout,
         ];
         let deadline = tokio::time::Instant::now() + timeout;
         let transport_for_standalone = match probe_server {
@@ -660,35 +677,87 @@ impl MuxSocket {
         timeout: Duration,
     ) -> (Option<SocketAddr>, NatMappingKind) {
         let sec = secondary.filter(|s| *s != primary && s.is_ipv4());
-        let first = match self.probe_public_address(primary, timeout).await {
-            Ok(addr) => addr,
-            Err(_) => {
-                // If primary probe port drops packets (e.g. lossy WAN), still fall back to secondary
-                // so we obtain a reflexive IPv4 candidate for P3 hole punching!
-                if let Some(sec_addr) = sec {
-                    let fb = self
-                        .probe_public_address(sec_addr, timeout.min(Duration::from_millis(1500)))
-                        .await
-                        .ok();
-                    return (fb, NatMappingKind::Unknown);
-                }
-                return (None, NatMappingKind::Unknown);
-            }
-        };
         let Some(sec_addr) = sec else {
-            return (Some(first), NatMappingKind::Unknown);
+            let first = self.probe_public_address(primary, timeout).await.ok();
+            return (first, NatMappingKind::Unknown);
         };
-        let sec_timeout = timeout.min(Duration::from_millis(1500));
-        match self.probe_public_address(sec_addr, sec_timeout).await {
-            Ok(second) => {
-                let nat = NatMappingKind::infer_from_dual_probe(first, second);
-                let chosen = match nat {
-                    NatMappingKind::SymmetricSequential { .. } => second,
-                    _ => first,
-                };
-                (Some(chosen), nat)
+
+        // Run primary first (for clean sequential stride ordering). If primary hasn't answered
+        // within half the budget (capped at 600ms), launch secondary in parallel for the remainder
+        // so lossy single-port recovers fast and UDP-blocked links fail in 1x timeout instead of 2x!
+        let deadline = tokio::time::Instant::now() + timeout;
+        let phase1 = (timeout / 2).min(Duration::from_millis(600));
+        let mut p1 = Box::pin(self.probe_public_address(primary, timeout));
+
+        match tokio::time::timeout(phase1, &mut p1).await {
+            Ok(Ok(first)) => {
+                let sec_budget = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .max(Duration::from_millis(600))
+                    .min(Duration::from_millis(1200));
+                match self.probe_public_address(sec_addr, sec_budget).await {
+                    Ok(second) => {
+                        let nat = NatMappingKind::infer_from_dual_probe(first, second);
+                        let chosen = match nat {
+                            NatMappingKind::SymmetricSequential { .. } => second,
+                            _ => first,
+                        };
+                        (Some(chosen), nat)
+                    }
+                    Err(_) => (Some(first), NatMappingKind::Unknown),
+                }
             }
-            Err(_) => (Some(first), NatMappingKind::Unknown),
+            Ok(Err(_)) => {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return (None, NatMappingKind::Unknown);
+                }
+                let fb = self.probe_public_address(sec_addr, rem).await.ok();
+                (fb, NatMappingKind::Unknown)
+            }
+            Err(_) => {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return (None, NatMappingKind::Unknown);
+                }
+                let mut p2 = Box::pin(self.probe_public_address(sec_addr, rem));
+                tokio::select! {
+                    r1 = &mut p1 => {
+                        match r1 {
+                            Ok(first) => {
+                                // p2 is already in-flight (sent after p1); give it a brief window to complete dual-probe.
+                                let extra = deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .min(Duration::from_millis(500));
+                                match tokio::time::timeout(extra, &mut p2).await {
+                                    Ok(Ok(second)) => {
+                                        let nat = NatMappingKind::infer_from_dual_probe(first, second);
+                                        let chosen = match nat {
+                                            NatMappingKind::SymmetricSequential { .. } => second,
+                                            _ => first,
+                                        };
+                                        (Some(chosen), nat)
+                                    }
+                                    _ => (Some(first), NatMappingKind::Unknown),
+                                }
+                            }
+                            Err(_) => {
+                                let fb = p2.await.ok();
+                                (fb, NatMappingKind::Unknown)
+                            }
+                        }
+                    }
+                    r2 = &mut p2 => {
+                        match r2 {
+                            Ok(second) => (Some(second), NatMappingKind::Unknown),
+                            Err(_) => {
+                                let fb = p1.await.ok();
+                                (fb, NatMappingKind::Unknown)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1002,10 +1071,37 @@ impl MuxSocket {
                 }
             }
             PathControlKind::PunchPong => {
-                self.path_manager
-                    .on_punch_pong(session_id, route, pkt.nonce);
+                self.path_manager.on_punch_pong_with_ts(
+                    session_id,
+                    route,
+                    pkt.nonce,
+                    Some(pkt.timestamp_ms),
+                );
             }
-            PathControlKind::PathClose => {}
+            PathControlKind::PathClose => {
+                self.path_manager.on_path_close(session_id, route);
+            }
+        }
+    }
+
+    /// Best-effort sends an authenticated `PathClose` notification over the active path on session close.
+    pub fn send_path_close(&self, session_id: SessionId) {
+        if let Some((key, relay, paths)) = self.path_manager.paths_for_probe(session_id) {
+            for (path_id, priority, route, state) in paths {
+                if state == crate::path_manager::PathState::Active {
+                    let pkt = PathControlPacket {
+                        kind: PathControlKind::PathClose,
+                        priority,
+                        session_id,
+                        path_id,
+                        nonce: rand::random(),
+                        timestamp_ms: 0,
+                    };
+                    let bytes = pkt.encode_signed(&key);
+                    self.send_via_route_slice(session_id, route, &relay, &bytes);
+                    break;
+                }
+            }
         }
     }
 
@@ -1096,9 +1192,10 @@ impl MuxSocket {
                 Poll::Pending => break,
             };
 
-            let hot = self.path_manager.load_hot_routes();
+            let mut hot = self.path_manager.load_hot_routes();
             let now_ms = self.path_manager.coarse_now_ms();
             let mut write_idx = base;
+            let mut pushed_to_ring = false;
 
             for i in 0..n {
                 let src_idx = base + i;
@@ -1120,31 +1217,41 @@ impl MuxSocket {
                             let segs = m.len.div_ceil(m.stride) as u64;
                             entry.stats.rx_packets.fetch_add(segs, Ordering::Relaxed);
                             entry.stats.last_rx_ms.store(now_ms, Ordering::Relaxed);
-                            if entry.needs_fallback_route {
+                            let sid = entry.session_id;
+                            let vaddr = entry.rx_virtual_addr;
+                            let needs_fb = entry.needs_fallback_route;
+                            if needs_fb {
+                                drop(hot);
                                 self.path_manager.record_fallback_rx_route(
-                                    entry.session_id,
+                                    sid,
                                     PathRoute::DirectUdp { remote: m.addr },
                                 );
+                                hot = self.path_manager.load_hot_routes();
                             }
                             if write_idx != src_idx {
                                 copy_between_io_slices(bufs, src_idx, 0..m.len, write_idx);
                             }
                             meta[write_idx] = RecvMeta {
-                                addr: entry.rx_virtual_addr,
+                                addr: vaddr,
                                 len: m.len,
                                 stride: m.stride,
-                                ecn: m.ecn,
+                                ecn: None,
                                 dst_ip: Some(self.virtual_local.ip()),
                             };
                             write_idx += 1;
                         }
                     } else {
-                        // Mixed/relayed GRO buffer: demux each segment cleanly.
+                        // Mixed/relayed GRO buffer: demux each segment cleanly into control/ring.
+                        drop(hot);
                         let mut off = 0;
                         while off < m.len {
                             let end = (off + m.stride).min(m.len);
                             self.handle_udp_rx(&bufs[src_idx][off..end], m.addr);
                             off = end;
+                        }
+                        hot = self.path_manager.load_hot_routes();
+                        if self.ring_len.load(Ordering::Acquire) > 0 {
+                            pushed_to_ring = true;
                         }
                     }
                     continue;
@@ -1156,20 +1263,25 @@ impl MuxSocket {
                     DemuxKind::Quic => {
                         if let Some(entry) = hot.lookup_direct_rx(m.addr) {
                             entry.stats.record_rx(now_ms);
-                            if entry.needs_fallback_route {
+                            let sid = entry.session_id;
+                            let vaddr = entry.rx_virtual_addr;
+                            let needs_fb = entry.needs_fallback_route;
+                            if needs_fb {
+                                drop(hot);
                                 self.path_manager.record_fallback_rx_route(
-                                    entry.session_id,
+                                    sid,
                                     PathRoute::DirectUdp { remote: m.addr },
                                 );
+                                hot = self.path_manager.load_hot_routes();
                             }
                             if write_idx != src_idx {
                                 copy_between_io_slices(bufs, src_idx, 0..m.len, write_idx);
                             }
                             meta[write_idx] = RecvMeta {
-                                addr: entry.rx_virtual_addr,
+                                addr: vaddr,
                                 len: m.len,
                                 stride: m.len,
-                                ecn: m.ecn,
+                                ecn: None,
                                 dst_ip: Some(self.virtual_local.ip()),
                             };
                             write_idx += 1;
@@ -1187,6 +1299,7 @@ impl MuxSocket {
                         if let Ok((hdr, inner_kind)) = parsed {
                             match hdr.kind {
                                 RelayKind::BindAck => {
+                                    drop(hot);
                                     self.path_manager.mark_udp_relay_bound(hdr.session_id);
                                     if let Some(observed) =
                                         decode_observed_addr(&bufs[src_idx][RELAY_HEADER_LEN..m.len])
@@ -1194,6 +1307,7 @@ impl MuxSocket {
                                         self.path_manager
                                             .record_relay_observed_addr(hdr.session_id, observed);
                                     }
+                                    hot = self.path_manager.load_hot_routes();
                                     trace!(session = ?hdr.session_id, src = %m.addr, "P4 UDP relay bound");
                                 }
                                 RelayKind::Data => match inner_kind {
@@ -1202,11 +1316,15 @@ impl MuxSocket {
                                             if let Some(ref s) = entry.udp_relay_stats {
                                                 s.record_rx(now_ms);
                                             }
-                                            if entry.needs_fallback_route {
+                                            let vaddr = entry.rx_virtual_addr;
+                                            let needs_fb = entry.needs_fallback_route;
+                                            if needs_fb {
+                                                drop(hot);
                                                 self.path_manager.record_fallback_rx_route(
                                                     hdr.session_id,
                                                     PathRoute::UdpRelay { relay_addr: m.addr },
                                                 );
+                                                hot = self.path_manager.load_hot_routes();
                                             }
                                             let payload_len = m.len - RELAY_HEADER_LEN;
                                             if write_idx == src_idx {
@@ -1222,21 +1340,23 @@ impl MuxSocket {
                                                 );
                                             }
                                             meta[write_idx] = RecvMeta {
-                                                addr: entry.rx_virtual_addr,
+                                                addr: vaddr,
                                                 len: payload_len,
                                                 stride: payload_len,
-                                                ecn: m.ecn,
+                                                ecn: None,
                                                 dst_ip: Some(self.virtual_local.ip()),
                                             };
                                             write_idx += 1;
                                         }
                                     }
                                     DemuxKind::PathControl => {
+                                        drop(hot);
                                         self.handle_relayed_control(
                                             hdr.session_id,
                                             PathRoute::UdpRelay { relay_addr: m.addr },
                                             &bufs[src_idx][RELAY_HEADER_LEN..m.len],
                                         );
+                                        hot = self.path_manager.load_hot_routes();
                                     }
                                     _ => {}
                                 },
@@ -1245,13 +1365,20 @@ impl MuxSocket {
                         }
                     }
                     DemuxKind::AddressProbe | DemuxKind::PathControl => {
+                        drop(hot);
                         self.handle_control_udp_rx(&bufs[src_idx][..m.len], m.addr);
+                        hot = self.path_manager.load_hot_routes();
                     }
                     DemuxKind::Unknown(_) => {}
                 }
             }
 
             *count = write_idx;
+            if pushed_to_ring {
+                // Stop draining OS socket immediately so poll_recv delivers queued GRO relay packets
+                // from inbound_ring right away without ever overflowing RING_SLOTS!
+                break;
+            }
         }
         Ok(())
     }
@@ -1264,9 +1391,11 @@ impl MuxSocket {
         remote: SocketAddr,
         transmit: &Transmit<'_>,
     ) -> io::Result<()> {
+        // Clear IP_ECN (ECT(0)) on outer UDP datagrams so ISP / CGNAT / Clash / VPN middleboxes
+        // that silently blackhole ECT-marked UDP packets never stall handshake or data flow.
         let out_tx = Transmit {
             destination: remote,
-            ecn: transmit.ecn,
+            ecn: None,
             contents: transmit.contents,
             segment_size: transmit.segment_size,
             src_ip: None,
@@ -1287,13 +1416,23 @@ impl MuxSocket {
             .segment_size
             .unwrap_or(transmit.contents.len())
             .max(1);
-        for seg in transmit.contents.chunks(seg_size) {
+        let num_segs = transmit.contents.len().div_ceil(seg_size);
+        if let Some(tx) = fallback_tx {
+            if transport.try_send_to(&[], remote).is_none() && tx.capacity() < num_segs {
+                self.mark_backpressure(BP_SIM);
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+        }
+        for (idx, seg) in transmit.contents.chunks(seg_size).enumerate() {
             if let Some(res) = transport.try_send_to(seg, remote) {
                 match res {
                     Ok(_) => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        self.mark_backpressure(bp_bit);
-                        return Err(e);
+                        if idx == 0 {
+                            self.mark_backpressure(bp_bit);
+                            return Err(e);
+                        }
+                        return Ok(());
                     }
                     Err(_) => continue,
                 }
@@ -1301,8 +1440,11 @@ impl MuxSocket {
             if let Some(tx) = fallback_tx {
                 if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send((remote, seg.to_vec()))
                 {
-                    self.mark_backpressure(BP_SIM);
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    if idx == 0 {
+                        self.mark_backpressure(BP_SIM);
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -1328,12 +1470,19 @@ impl MuxSocket {
             .segment_size
             .unwrap_or(transmit.contents.len())
             .max(1);
-        for seg in transmit.contents.chunks(seg_size) {
+        let num_segs = transmit.contents.len().div_ceil(seg_size);
+        if !transport.supports_direct_poll() {
+            if let Some(tx) = fallback_tx {
+                if tx.capacity() < num_segs {
+                    self.mark_backpressure(BP_SIM);
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+            }
+        }
+        for (idx, seg) in transmit.contents.chunks(seg_size).enumerate() {
             let Ok(total) = encode_udp_relay_into(hdr, seg, &mut stack_buf) else {
                 continue;
             };
-            // Do not set IP_ECN on outer P4 UDP relay datagrams: p2p-server does not forward
-            // IP ECN markings, and some ISP/VPN middleboxes silently drop ECT(0)-marked UDP packets.
             let out_tx = Transmit {
                 destination: relay_addr,
                 ecn: None,
@@ -1345,8 +1494,12 @@ impl MuxSocket {
                 match res {
                     Ok(()) => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        self.mark_backpressure(bp_bit);
-                        return Err(e);
+                        // Never report WouldBlock after segments 0..idx were already sent on the wire!
+                        if idx == 0 {
+                            self.mark_backpressure(bp_bit);
+                            return Err(e);
+                        }
+                        return Ok(());
                     }
                     Err(_) => continue,
                 }
@@ -1355,8 +1508,11 @@ impl MuxSocket {
                 if let Err(mpsc::error::TrySendError::Full(_)) =
                     tx.try_send((relay_addr, stack_buf[..total].to_vec()))
                 {
-                    self.mark_backpressure(BP_SIM);
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    if idx == 0 {
+                        self.mark_backpressure(BP_SIM);
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -1400,10 +1556,17 @@ impl UdpPoller for MuxPoller {
                 .fetch_and(!BP_PROMOTED, Ordering::AcqRel);
         }
 
-        if (mask & (BP_TCP | BP_SIM)) != 0 {
-            let mut waker_slot = self.mux.tx_backpressure_waker.lock();
+        if (mask & BP_TCP) != 0 && !self.mux.path_manager.any_session_routing_tcp() {
+            // Active route already upgraded off P5 TCP/TLS; clear stale TCP backpressure immediately!
+            self.mux.clear_backpressure(BP_TCP);
+        }
+
+        if (self.mux.backpressure_mask.load(Ordering::Acquire) & (BP_TCP | BP_SIM)) != 0 {
+            let mut wakers = self.mux.tx_backpressure_wakers.lock();
             if (self.mux.backpressure_mask.load(Ordering::Acquire) & (BP_TCP | BP_SIM)) != 0 {
-                *waker_slot = Some(cx.waker().clone());
+                if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                    wakers.push(cx.waker().clone());
+                }
                 return Poll::Pending;
             }
         }
@@ -1476,12 +1639,23 @@ impl AsyncUdpSocket for MuxSocket {
                         .segment_size
                         .unwrap_or(transmit.contents.len())
                         .max(1);
-                    for seg in transmit.contents.chunks(seg_size) {
+                    let num_segs = transmit.contents.len().div_ceil(seg_size);
+                    // Atomic capacity check: NEVER enqueue a partial GSO Transmit and return WouldBlock!
+                    // Otherwise Quinn retries the entire batch from segment 0 forever (P5 livelock).
+                    let needed = num_segs.min(tx.max_capacity());
+                    if tx.capacity() < needed {
+                        self.mark_backpressure(BP_TCP);
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    for (idx, seg) in transmit.contents.chunks(seg_size).enumerate() {
                         match tx.try_send(seg.to_vec()) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 self.mark_backpressure(BP_TCP);
-                                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                                if idx == 0 {
+                                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                                }
+                                break;
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
@@ -1506,101 +1680,127 @@ impl AsyncUdpSocket for MuxSocket {
 
         let mut count = 0usize;
 
-        // 1. Drain fixed-slot ring buffer first (P5 TCP relay & simulated transports).
-        // Zero lock overhead on production direct UDP / P4 UDP relay paths when ring_len == 0!
-        if self.ring_len.load(Ordering::Acquire) > 0 {
+        loop {
+            // 1. Drain fixed-slot ring buffer first (P5 TCP relay, simulated transports, & mixed GRO).
+            // Zero lock overhead on production direct UDP / P4 UDP relay paths when ring_len == 0!
+            if self.ring_len.load(Ordering::Acquire) > 0 {
+                let mut ring = self.inbound_ring.lock();
+                while count < max {
+                    let Some((peer_addr, n)) = ring.pop_into(&mut bufs[count]) else {
+                        break;
+                    };
+                    meta[count] = RecvMeta {
+                        addr: peer_addr,
+                        len: n,
+                        stride: n,
+                        ecn: None,
+                        dst_ip: Some(self.virtual_local.ip()),
+                    };
+                    count += 1;
+                }
+                self.ring_len.store(ring.len, Ordering::Release);
+            }
+
+            // 2. Direct zero-copy batched poll of production OS IPv4 UDP socket
+            if count < max && self.v4_transport.supports_direct_poll() {
+                if let Err(e) = self.poll_direct_transport(
+                    cx,
+                    self.v4_transport.as_ref(),
+                    bufs,
+                    meta,
+                    &mut count,
+                    max,
+                ) {
+                    return Poll::Ready(Err(e));
+                }
+            }
+
+            // 3. Direct zero-copy batched poll of production OS IPv6 UDP socket
+            if count < max {
+                if let Some(ref v6) = self.v6_transport {
+                    if v6.supports_direct_poll() {
+                        if let Err(e) =
+                            self.poll_direct_transport(cx, v6.as_ref(), bufs, meta, &mut count, max)
+                        {
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                }
+            }
+
+            // 4. Direct zero-copy batched poll of any promoted Birthday ephemeral OS sockets
+            let gen_before = self.promoted_gen.load(Ordering::Acquire);
+            if count < max && self.has_session_direct.load(Ordering::Acquire) {
+                let promoted = self.session_direct_transports.load();
+                for entry in promoted.iter() {
+                    if count >= max {
+                        break;
+                    }
+                    if entry.transport.supports_direct_poll() {
+                        if let Err(e) = self.poll_direct_transport(
+                            cx,
+                            entry.transport.as_ref(),
+                            bufs,
+                            meta,
+                            &mut count,
+                            max,
+                        ) {
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                }
+            }
+
+            // 5. If a mixed/relayed GRO buffer just pushed packets into inbound_ring, drain them immediately.
+            if count < max && self.ring_len.load(Ordering::Acquire) > 0 {
+                let mut ring = self.inbound_ring.lock();
+                while count < max {
+                    let Some((peer_addr, n)) = ring.pop_into(&mut bufs[count]) else {
+                        break;
+                    };
+                    meta[count] = RecvMeta {
+                        addr: peer_addr,
+                        len: n,
+                        stride: n,
+                        ecn: None,
+                        dst_ip: Some(self.virtual_local.ip()),
+                    };
+                    count += 1;
+                }
+                self.ring_len.store(ring.len, Ordering::Release);
+            }
+
+            if count > 0 {
+                return Poll::Ready(Ok(count));
+            }
+
+            // Register waker on the ring buffer (re-checking ring + promoted_gen under lock
+            // to eliminate all lost-wakeup races with P5 RX, simulators, or Birthday promotion).
             let mut ring = self.inbound_ring.lock();
-            while count < max {
-                let Some((peer_addr, n)) = ring.pop_into(&mut bufs[count]) else {
-                    break;
-                };
-                meta[count] = RecvMeta {
-                    addr: peer_addr,
-                    len: n,
-                    stride: n,
-                    ecn: None,
-                    dst_ip: Some(self.virtual_local.ip()),
-                };
-                count += 1;
-            }
-            self.ring_len.store(ring.len, Ordering::Release);
-        }
-
-        // 2. Direct zero-copy batched poll of production OS IPv4 UDP socket
-        if count < max && self.v4_transport.supports_direct_poll() {
-            if let Err(e) = self.poll_direct_transport(
-                cx,
-                self.v4_transport.as_ref(),
-                bufs,
-                meta,
-                &mut count,
-                max,
-            ) {
-                return Poll::Ready(Err(e));
-            }
-        }
-
-        // 3. Direct zero-copy batched poll of production OS IPv6 UDP socket
-        if count < max {
-            if let Some(ref v6) = self.v6_transport {
-                if v6.supports_direct_poll() {
-                    if let Err(e) =
-                        self.poll_direct_transport(cx, v6.as_ref(), bufs, meta, &mut count, max)
-                    {
-                        return Poll::Ready(Err(e));
-                    }
+            if ring.len > 0 {
+                while count < max {
+                    let Some((peer_addr, n)) = ring.pop_into(&mut bufs[count]) else {
+                        break;
+                    };
+                    meta[count] = RecvMeta {
+                        addr: peer_addr,
+                        len: n,
+                        stride: n,
+                        ecn: None,
+                        dst_ip: Some(self.virtual_local.ip()),
+                    };
+                    count += 1;
                 }
+                self.ring_len.store(ring.len, Ordering::Release);
+                return Poll::Ready(Ok(count));
             }
-        }
-
-        // 4. Direct zero-copy batched poll of any promoted Birthday ephemeral OS sockets
-        if count < max && self.has_session_direct.load(Ordering::Relaxed) {
-            let promoted = self.session_direct_transports.load();
-            for entry in promoted.iter() {
-                if count >= max {
-                    break;
-                }
-                if entry.transport.supports_direct_poll() {
-                    if let Err(e) = self.poll_direct_transport(
-                        cx,
-                        entry.transport.as_ref(),
-                        bufs,
-                        meta,
-                        &mut count,
-                        max,
-                    ) {
-                        return Poll::Ready(Err(e));
-                    }
-                }
+            if self.promoted_gen.load(Ordering::Acquire) != gen_before {
+                drop(ring);
+                continue;
             }
+            ring.waker = Some(cx.waker().clone());
+            return Poll::Pending;
         }
-
-        if count > 0 {
-            return Poll::Ready(Ok(count));
-        }
-
-        // Register waker on the ring buffer (re-checking under lock to prevent lost-wakeup races
-        // with concurrent P5 TCP relay RX, simulator pumps, or newly promoted sockets).
-        let mut ring = self.inbound_ring.lock();
-        if ring.len > 0 {
-            while count < max {
-                let Some((peer_addr, n)) = ring.pop_into(&mut bufs[count]) else {
-                    break;
-                };
-                meta[count] = RecvMeta {
-                    addr: peer_addr,
-                    len: n,
-                    stride: n,
-                    ecn: None,
-                    dst_ip: Some(self.virtual_local.ip()),
-                };
-                count += 1;
-            }
-            self.ring_len.store(ring.len, Ordering::Release);
-            return Poll::Ready(Ok(count));
-        }
-        ring.waker = Some(cx.waker().clone());
-        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -1710,5 +1910,88 @@ mod tests {
             .await
             .unwrap();
         assert!(mux.try_send(&tx1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn p5_multi_segment_gso_is_atomic_and_clears_bp_when_upgraded_off_tcp() {
+        use crate::path_manager::RelayRuntime;
+        use crate::transport::RealUdpTransport;
+        use p2p_proto::crypto::SessionKey;
+        use p2p_proto::priority::Candidate;
+        use std::future::poll_fn;
+
+        let pm = PathManager::new(Duration::from_secs(3));
+        let v4 = RealUdpTransport::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let mux = MuxSocket::new(v4, None, Arc::clone(&pm)).unwrap();
+
+        let sid = SessionId::random();
+        let key = SessionKey::random();
+        // Channel capacity = 4; pre-fill 2 slots so only 2 remain.
+        let (tcp_tx, mut tcp_rx) = mpsc::channel::<Vec<u8>>(4);
+        tcp_tx.try_send(b"pre1".to_vec()).unwrap();
+        tcp_tx.try_send(b"pre2".to_vec()).unwrap();
+
+        let direct_addr: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+        let relay = RelayRuntime {
+            role: RelayRole::Initiator,
+            auth_tag: [0u8; 16],
+            expires_unix_sec: 9_999_999_999,
+            relay_udp_addr: None,
+            relay_tcp_addr: Some("127.0.0.1:4433".parse().unwrap()),
+            udp_bound: false,
+            tcp_bound: true,
+            tcp_tx: Some(tcp_tx),
+        };
+        let reg = pm.register_session(
+            sid,
+            key,
+            true,
+            NatMappingKind::EndpointIndependent,
+            NatMappingKind::EndpointIndependent,
+            &[Candidate::new(direct_addr, PathPriority::LanDirect)],
+            &[],
+            relay,
+        );
+        pm.on_punch_pong(sid, PathRoute::TcpTlsRelay, 1);
+
+        // 4-segment GSO Transmit (each 6 bytes = 24 bytes total) against only 2 free slots:
+        // MUST reject atomically with WouldBlock and enqueue ZERO partial frames (no livelock!).
+        let gso_payload = b"@seg00@seg01@seg02@seg03";
+        let gso_tx = Transmit {
+            destination: reg.virtual_addr,
+            ecn: None,
+            contents: gso_payload,
+            segment_size: Some(6),
+            src_ip: None,
+        };
+        let err = mux.try_send(&gso_tx).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        // Exactly the 2 pre-filled items remain; 0 partial segments were pushed!
+        assert_eq!(tcp_rx.recv().await.unwrap(), b"pre1");
+        assert_eq!(tcp_rx.recv().await.unwrap(), b"pre2");
+        assert!(tcp_rx.try_recv().is_err());
+
+        // Now all 4 slots are free -> atomic 4-segment GSO send succeeds in order!
+        mux.clear_backpressure(BP_TCP);
+        assert!(mux.try_send(&gso_tx).is_ok());
+        assert_eq!(tcp_rx.recv().await.unwrap(), b"@seg00");
+        assert_eq!(tcp_rx.recv().await.unwrap(), b"@seg01");
+        assert_eq!(tcp_rx.recv().await.unwrap(), b"@seg02");
+        assert_eq!(tcp_rx.recv().await.unwrap(), b"@seg03");
+
+        // Now mark BP_TCP again, then upgrade route P5 -> P0 Direct:
+        // MuxPoller MUST clear stale BP_TCP and immediately become Ready without waiting on TCP!
+        mux.mark_backpressure(BP_TCP);
+        let mut poller = Arc::clone(&mux).create_io_poller();
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
+
+        pm.on_punch_pong(sid, PathRoute::DirectUdp { remote: direct_addr }, 2);
+        poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
     }
 }
