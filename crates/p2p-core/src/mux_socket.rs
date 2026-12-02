@@ -1,50 +1,174 @@
 use crate::path_manager::{PathManager, PathRoute};
 use crate::transport::UdpTransport;
+use arc_swap::ArcSwap;
 use p2p_proto::crypto::{CertFingerprint, SessionId};
 use p2p_proto::demux::{classify_packet, DemuxKind};
-use p2p_proto::priority::PathPriority;
+use p2p_proto::priority::{NatMappingKind, PathPriority};
 use p2p_proto::probe::AddressProbePacket;
 use p2p_proto::punch::{PathControlKind, PathControlPacket};
 use p2p_proto::relay::{
-    decode_udp_relay_packet, encode_udp_relay_packet, read_tcp_relay_frame, write_tcp_relay_frame,
-    RelayHeader, RelayKind, RelayRole,
+    append_tcp_relay_frame, decode_observed_addr, decode_udp_relay_packet, encode_udp_relay_into,
+    read_tcp_relay_frame, write_tcp_relay_frame, RelayHeader, RelayKind, RelayRole,
+    RELAY_HEADER_LEN,
 };
 use p2p_proto::tls::{build_tls13_client_config, PinnedServerCertVerifier};
+use p2p_proto::MAX_DATAGRAM_PAYLOAD;
 use parking_lot::Mutex;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use rustls::pki_types::ServerName;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Range;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, trace, warn};
 
-struct InboundQuicQueue {
-    packets: VecDeque<(SocketAddr, Vec<u8>)>,
+const RING_SLOTS: usize = 512;
+const RING_SLOT_INIT_CAP: usize = 1600;
+const P5_CHANNEL_CAPACITY: usize = 512;
+const MAX_TLS_BATCH_BYTES: usize = 16 * 1024;
+
+const BP_V4: u8 = 1 << 0;
+const BP_V6: u8 = 1 << 1;
+const BP_PROMOTED: u8 = 1 << 2;
+const BP_TCP: u8 = 1 << 3;
+const BP_SIM: u8 = 1 << 4;
+
+struct RingSlot {
+    peer: SocketAddr,
+    data: Vec<u8>,
+}
+
+/// Pre-allocated fixed-slot ring buffer used ONLY for P5 TCP/TLS relay RX and non-direct-poll
+/// test simulators (eliminates per-packet `Vec` heap allocation in steady state).
+struct FixedQuicRing {
+    slots: Vec<RingSlot>,
+    head: usize,
+    tail: usize,
+    len: usize,
     waker: Option<Waker>,
+}
+
+impl FixedQuicRing {
+    fn new(capacity: usize) -> Self {
+        let dummy = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let mut slots = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            slots.push(RingSlot {
+                peer: dummy,
+                data: Vec::with_capacity(RING_SLOT_INIT_CAP),
+            });
+        }
+        Self {
+            slots,
+            head: 0,
+            tail: 0,
+            len: 0,
+            waker: None,
+        }
+    }
+
+    fn push_slice(&mut self, peer: SocketAddr, payload: &[u8]) -> Option<Waker> {
+        if self.len == self.slots.len() {
+            return None;
+        }
+        let slot = &mut self.slots[self.tail];
+        slot.peer = peer;
+        slot.data.clear();
+        slot.data.extend_from_slice(payload);
+        self.tail = (self.tail + 1) % self.slots.len();
+        self.len += 1;
+        self.waker.take()
+    }
+
+    fn pop_into(&mut self, dst: &mut [u8]) -> Option<(SocketAddr, usize)> {
+        if self.len == 0 {
+            return None;
+        }
+        let slot = &self.slots[self.head];
+        let n = slot.data.len().min(dst.len());
+        dst[..n].copy_from_slice(&slot.data[..n]);
+        let peer = slot.peer;
+        self.head = (self.head + 1) % self.slots.len();
+        self.len -= 1;
+        Some((peer, n))
+    }
+}
+
+#[derive(Clone)]
+struct SessionDirectEntry {
+    session_id: SessionId,
+    transport: Arc<dyn UdpTransport>,
+    fallback_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+}
+
+#[inline]
+fn is_retryable_udp_send_err(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+    )
+}
+
+#[inline]
+fn copy_between_io_slices(
+    bufs: &mut [IoSliceMut<'_>],
+    src_idx: usize,
+    src_range: Range<usize>,
+    dst_idx: usize,
+) {
+    debug_assert!(dst_idx < src_idx);
+    let (left, right) = bufs.split_at_mut(src_idx);
+    let src = &right[0][src_range];
+    let dst = &mut left[dst_idx][..src.len()];
+    dst.copy_from_slice(src);
 }
 
 /// Single-socket UDP multiplexer + TCP/TLS relay bridge implementing `quinn::AsyncUdpSocket`.
 ///
-/// All custom packets (0x10..=0x1F) are handled internally; QUIC packets (>= 0x40) are
-/// transparently routed to/from `quinn` over the highest-priority healthy path (P0..P5).
+/// Production hot-path design:
+/// - **Zero-copy batched RX**: `poll_recv` polls OS UDP sockets directly via `quinn::udp::UdpSocketState`
+///   (GRO/recvmmsg/WSARecvMsg) into Quinn's `bufs[..]`. Direct QUIC datagrams (including GRO super-buffers)
+///   are delivered in-place with zero copies; P4 UDP relay QUIC payloads are memmoved in-place; control
+///   packets (`0x10..=0x1F`) are handled inline. No recv pump tasks, no `BoxFuture`, no `to_vec()`.
+/// - **Zero-alloc TX + UDP GSO + real backpressure**: `try_send` reads the lock-free `HotRouteTable`,
+///   sends Direct UDP via `UdpSocketState::send` (GSO `UDP_SEND_MSG_SIZE` / `UDP_SEGMENT`), encodes
+///   P4 UDP relay packets in a stack buffer, and propagates genuine `WouldBlock` paired with a real
+///   `MuxPoller` waiting on OS socket writability / P5 channel capacity.
+/// - **Pre-allocated fixed-slot ring buffer**: only used for P5 TCP/TLS relay RX and non-direct-poll
+///   simulated test transports.
 pub struct MuxSocket {
     v4_local: SocketAddr,
     v6_local: Option<SocketAddr>,
     virtual_local: SocketAddr,
     v4_transport: Arc<dyn UdpTransport>,
     v6_transport: Option<Arc<dyn UdpTransport>>,
-    v4_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    /// Fallback async send pump channels (only populated for non-direct-poll simulated transports).
+    v4_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     v6_tx: Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>,
-    inbound_quic: Mutex<InboundQuicQueue>,
+    has_session_direct: AtomicBool,
+    session_direct_transports: ArcSwap<Vec<SessionDirectEntry>>,
+    /// Fast atomic count of queued packets in `inbound_ring` so direct-poll RX skips locking when 0.
+    ring_len: AtomicUsize,
+    inbound_ring: Mutex<FixedQuicRing>,
+    /// Set true once Quinn's Endpoint driver starts polling `poll_recv`.
+    endpoint_polling: AtomicBool,
+    /// Bitmask of transports that most recently returned `WouldBlock` in `try_send`.
+    backpressure_mask: AtomicU8,
+    /// Waker registered by `MuxPoller` when waiting on `BP_TCP` or `BP_SIM` channel capacity.
+    tx_backpressure_waker: Mutex<Option<Waker>>,
     pending_probes: Mutex<HashMap<u64, oneshot::Sender<SocketAddr>>>,
     path_manager: Arc<PathManager>,
     shutdown_tx: watch::Sender<bool>,
@@ -56,6 +180,8 @@ impl fmt::Debug for MuxSocket {
             .field("v4_local", &self.v4_local)
             .field("v6_local", &self.v6_local)
             .field("virtual_local", &self.virtual_local)
+            .field("v4_direct_poll", &self.v4_transport.supports_direct_poll())
+            .field("max_gso", &self.v4_transport.max_transmit_segments())
             .finish()
     }
 }
@@ -73,13 +199,22 @@ impl MuxSocket {
         };
         let virtual_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 9999);
 
-        let (v4_tx, mut v4_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
-        let (v6_tx, v6_rx_opt) = if v6.is_some() {
+        let v4_direct = v4.supports_direct_poll();
+        let (v4_tx, v4_rx_opt) = if !v4_direct {
+            let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let v6_direct = v6.as_ref().is_some_and(|s| s.supports_direct_poll());
+        let (v6_tx, v6_rx_opt) = if v6.is_some() && !v6_direct {
             let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
             (Some(tx), Some(rx))
         } else {
             (None, None)
         };
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let mux = Arc::new(Self {
@@ -90,59 +225,68 @@ impl MuxSocket {
             v6_transport: v6.as_ref().map(Arc::clone),
             v4_tx,
             v6_tx,
-            inbound_quic: Mutex::new(InboundQuicQueue {
-                packets: VecDeque::with_capacity(512),
-                waker: None,
-            }),
+            has_session_direct: AtomicBool::new(false),
+            session_direct_transports: ArcSwap::from_pointee(Vec::new()),
+            ring_len: AtomicUsize::new(0),
+            inbound_ring: Mutex::new(FixedQuicRing::new(RING_SLOTS)),
+            endpoint_polling: AtomicBool::new(false),
+            backpressure_mask: AtomicU8::new(0),
+            tx_backpressure_waker: Mutex::new(None),
             pending_probes: Mutex::new(HashMap::new()),
             path_manager,
             shutdown_tx,
         });
 
-        // IPv4 send pump
-        {
-            let transport = Arc::clone(&v4);
-            let mut shut = shutdown_rx.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = shut.changed() => {
-                            if *shut.borrow() { break; }
-                        }
-                        item = v4_rx.recv() => {
-                            let Some((dst, data)) = item else { break; };
-                            let _ = transport.send_to(&data, dst).await;
-                        }
-                    }
-                }
-            });
-        }
-
-        // IPv4 recv pump
-        {
-            let transport = Arc::clone(&v4);
-            let mux_ref = Arc::clone(&mux);
-            let mut shut = shutdown_rx.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                loop {
-                    tokio::select! {
-                        _ = shut.changed() => {
-                            if *shut.borrow() { break; }
-                        }
-                        res = transport.recv_from(&mut buf) => {
-                            let Ok((n, src)) = res else { continue; };
-                            mux_ref.handle_udp_rx(&buf[..n], src);
+        // Only spawn IPv4 background send/recv pumps for non-direct-poll transports (simulators).
+        // Production RealUdpTransport sockets are polled directly inside AsyncUdpSocket::poll_recv
+        // and sent synchronously via try_send_transmit!
+        if let Some(mut v4_rx) = v4_rx_opt {
+            {
+                let transport = Arc::clone(&v4);
+                let mux_ref = Arc::clone(&mux);
+                let mut shut = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = shut.changed() => {
+                                if *shut.borrow() { break; }
+                            }
+                            item = v4_rx.recv() => {
+                                let Some((dst, data)) = item else { break; };
+                                mux_ref.clear_backpressure(BP_SIM);
+                                let _ = transport.send_to(&data, dst).await;
+                            }
                         }
                     }
-                }
-            });
+                    mux_ref.clear_backpressure(BP_SIM);
+                });
+            }
+            {
+                let transport = Arc::clone(&v4);
+                let mux_ref = Arc::clone(&mux);
+                let mut shut = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        tokio::select! {
+                            _ = shut.changed() => {
+                                if *shut.borrow() { break; }
+                            }
+                            res = transport.recv_from(&mut buf) => {
+                                let Ok((n, src)) = res else { continue; };
+                                mux_ref.handle_udp_rx(&buf[..n], src);
+                            }
+                        }
+                    }
+                });
+            }
         }
 
-        // Optional IPv6 send & recv pumps
+        // Optional IPv6 background pumps (only for non-direct-poll transports)
         if let (Some(v6_sock), Some(mut v6_rx)) = (v6, v6_rx_opt) {
             {
                 let transport = Arc::clone(&v6_sock);
+                let mux_ref = Arc::clone(&mux);
                 let mut shut = shutdown_rx.clone();
                 tokio::spawn(async move {
                     loop {
@@ -152,10 +296,12 @@ impl MuxSocket {
                             }
                             item = v6_rx.recv() => {
                                 let Some((dst, data)) = item else { break; };
+                                mux_ref.clear_backpressure(BP_SIM);
                                 let _ = transport.send_to(&data, dst).await;
                             }
                         }
                     }
+                    mux_ref.clear_backpressure(BP_SIM);
                 });
             }
             {
@@ -184,6 +330,10 @@ impl MuxSocket {
 
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.session_direct_transports.store(Arc::new(Vec::new()));
+        self.has_session_direct.store(false, Ordering::Release);
+        self.clear_backpressure(BP_TCP | BP_SIM);
+        self.wake_poll_recv();
     }
 
     pub fn v4_local_addr(&self) -> SocketAddr {
@@ -198,73 +348,221 @@ impl MuxSocket {
         &self.path_manager
     }
 
-    /// Zero-allocation fast path: attempts synchronous non-blocking OS UDP send first,
-    /// falling back to the async send pump on `WouldBlock` or simulated transports.
-    pub fn send_udp_raw_slice(&self, dst: SocketAddr, data: &[u8]) -> bool {
-        match dst {
-            SocketAddr::V4(_) => {
-                if let Some(res) = self.v4_transport.try_send_to(data, dst) {
-                    match res {
-                        Ok(_) => return true,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => return false,
-                    }
+    /// Spawns a fresh ephemeral IPv4 UDP socket behind the same OS/simulated NAT box
+    /// (used by Birthday Paradox multi-socket NAT hole punching).
+    pub async fn spawn_ephemeral_v4(&self) -> io::Result<Option<Arc<dyn UdpTransport>>> {
+        self.v4_transport.spawn_ephemeral().await
+    }
+
+    /// Promotes a winning Birthday Paradox ephemeral UDP socket to handle direct UDP I/O
+    /// for `session_id` without interrupting P4/P5 relays or the live QUIC connection.
+    pub fn attach_session_direct_transport(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        transport: Arc<dyn UdpTransport>,
+        session_shutdown: watch::Receiver<bool>,
+    ) {
+        transport.promote_buffers();
+        let is_direct = transport.supports_direct_poll();
+        let (fallback_tx, fallback_rx) = if !is_direct {
+            let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(2048);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        // Atomically insert/replace entry in lock-free ArcSwap list
+        self.session_direct_transports.rcu(|cur| {
+            let mut next = Vec::with_capacity(cur.len() + 1);
+            for item in cur.iter() {
+                if item.session_id != session_id {
+                    next.push(item.clone());
                 }
-                self.v4_tx.try_send((dst, data.to_vec())).is_ok()
             }
-            SocketAddr::V6(_) => {
-                if let Some(ref t) = self.v6_transport {
-                    if let Some(res) = t.try_send_to(data, dst) {
-                        match res {
-                            Ok(_) => return true,
-                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(_) => return false,
+            next.push(SessionDirectEntry {
+                session_id,
+                transport: Arc::clone(&transport),
+                fallback_tx: fallback_tx.clone(),
+            });
+            next
+        });
+        self.has_session_direct.store(true, Ordering::Release);
+
+        if is_direct {
+            // Wake Quinn's poll_recv so it registers readiness on the newly promoted OS socket!
+            self.wake_poll_recv();
+            // Detach cleanly when session or mux shuts down.
+            let mux_ref = Arc::clone(self);
+            let mut sess_shut = session_shutdown;
+            let mut mux_shut = self.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = sess_shut.wait_for(|v| *v) => {}
+                    _ = mux_shut.wait_for(|v| *v) => {}
+                }
+                mux_ref.detach_session_direct_transport(session_id);
+            });
+        } else if let Some(mut rx) = fallback_rx {
+            // Send pump for simulated promoted session socket
+            {
+                let t = Arc::clone(&transport);
+                let mux_ref = Arc::clone(self);
+                let mut sess_shut = session_shutdown.clone();
+                let mut mux_shut = self.shutdown_tx.subscribe();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = sess_shut.changed() => {
+                                if *sess_shut.borrow() { break; }
+                            }
+                            _ = mux_shut.changed() => {
+                                if *mux_shut.borrow() { break; }
+                            }
+                            item = rx.recv() => {
+                                let Some((dst, data)) = item else { break; };
+                                mux_ref.clear_backpressure(BP_SIM);
+                                let _ = t.send_to(&data, dst).await;
+                            }
                         }
                     }
-                }
-                match &self.v6_tx {
-                    Some(tx) => tx.try_send((dst, data.to_vec())).is_ok(),
-                    None => false,
-                }
+                    mux_ref.clear_backpressure(BP_SIM);
+                });
             }
+
+            // Recv pump for simulated promoted session socket
+            {
+                let t = Arc::clone(&transport);
+                let mux_ref = Arc::clone(self);
+                let mut sess_shut = session_shutdown;
+                let mut mux_shut = self.shutdown_tx.subscribe();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        tokio::select! {
+                            _ = sess_shut.changed() => {
+                                if *sess_shut.borrow() { break; }
+                            }
+                            _ = mux_shut.changed() => {
+                                if *mux_shut.borrow() { break; }
+                            }
+                            res = t.recv_from(&mut buf) => {
+                                let Ok((n, src)) = res else { continue; };
+                                mux_ref.handle_udp_rx(&buf[..n], src);
+                            }
+                        }
+                    }
+                    mux_ref.detach_session_direct_transport(session_id);
+                });
+            }
+        }
+    }
+
+    pub fn detach_session_direct_transport(&self, session_id: SessionId) {
+        let mut now_empty = false;
+        self.session_direct_transports.rcu(|cur| {
+            let next: Vec<SessionDirectEntry> = cur
+                .iter()
+                .filter(|e| e.session_id != session_id)
+                .cloned()
+                .collect();
+            now_empty = next.is_empty();
+            next
+        });
+        if now_empty {
+            self.has_session_direct.store(false, Ordering::Release);
+        }
+    }
+
+    /// Injects an inbound UDP datagram received on an ephemeral Birthday socket into demux.
+    pub fn inject_inbound_udp(&self, data: &[u8], src: SocketAddr) {
+        self.handle_udp_rx(data, src);
+    }
+
+    #[inline]
+    fn mark_backpressure(&self, bit: u8) {
+        self.backpressure_mask.fetch_or(bit, Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_backpressure(&self, bits: u8) {
+        let prev = self.backpressure_mask.fetch_and(!bits, Ordering::AcqRel);
+        if (prev & bits) != 0 {
+            if let Some(w) = self.tx_backpressure_waker.lock().take() {
+                w.wake();
+            }
+        }
+    }
+
+    #[inline]
+    fn wake_poll_recv(&self) {
+        if let Some(w) = self.inbound_ring.lock().waker.take() {
+            w.wake();
+        }
+    }
+
+    fn send_control_via_transport(
+        transport: &dyn UdpTransport,
+        fallback_tx: Option<&mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+        dst: SocketAddr,
+        data: &[u8],
+    ) -> bool {
+        if let Some(res) = transport.try_send_to(data, dst) {
+            match res {
+                Ok(_) => return true,
+                Err(err) if is_retryable_udp_send_err(&err) => {
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                    ) {
+                        if let Some(Ok(_)) = transport.try_send_to(data, dst) {
+                            return true;
+                        }
+                    }
+                    // For control probes on direct OS socket, WouldBlock drops once and retries next tick.
+                    if fallback_tx.is_none() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        match fallback_tx {
+            Some(tx) => tx.try_send((dst, data.to_vec())).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Zero-allocation fast path for control/raw UDP datagrams.
+    pub fn send_udp_raw_slice(&self, dst: SocketAddr, data: &[u8]) -> bool {
+        match dst {
+            SocketAddr::V4(_) => Self::send_control_via_transport(
+                self.v4_transport.as_ref(),
+                self.v4_tx.as_ref(),
+                dst,
+                data,
+            ),
+            SocketAddr::V6(_) => match &self.v6_transport {
+                Some(t) => Self::send_control_via_transport(
+                    t.as_ref(),
+                    self.v6_tx.as_ref(),
+                    dst,
+                    data,
+                ),
+                None => false,
+            },
         }
     }
 
     /// Sends a raw UDP datagram over the IPv4 or IPv6 socket matching `dst`'s address family.
     pub fn send_udp_raw(&self, dst: SocketAddr, data: Vec<u8>) -> bool {
-        match dst {
-            SocketAddr::V4(_) => {
-                if let Some(res) = self.v4_transport.try_send_to(&data, dst) {
-                    match res {
-                        Ok(_) => return true,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => return false,
-                    }
-                }
-                self.v4_tx.try_send((dst, data)).is_ok()
-            }
-            SocketAddr::V6(_) => {
-                if let Some(ref t) = self.v6_transport {
-                    if let Some(res) = t.try_send_to(&data, dst) {
-                        match res {
-                            Ok(_) => return true,
-                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(_) => return false,
-                        }
-                    }
-                }
-                match &self.v6_tx {
-                    Some(tx) => tx.try_send((dst, data)).is_ok(),
-                    None => false,
-                }
-            }
-        }
+        self.send_udp_raw_slice(dst, &data)
     }
 
-    /// Sends a payload encapsulated in a self-developed UDP Relay packet (P4).
+    /// Zero-allocation stack-buffer encoder + sender for self-developed UDP Relay packets (P4).
     pub fn send_udp_relay(&self, relay_addr: SocketAddr, hdr: &RelayHeader, payload: &[u8]) -> bool {
-        match encode_udp_relay_packet(hdr, payload) {
-            Ok(encoded) => self.send_udp_raw(relay_addr, encoded),
+        let mut stack_buf = [0u8; RELAY_HEADER_LEN + MAX_DATAGRAM_PAYLOAD];
+        match encode_udp_relay_into(hdr, payload, &mut stack_buf) {
+            Ok(total) => self.send_udp_raw_slice(relay_addr, &stack_buf[..total]),
             Err(err) => {
                 warn!(%err, "failed to encode UDP relay packet");
                 false
@@ -272,7 +570,8 @@ impl MuxSocket {
         }
     }
 
-    /// Probes our public reflexive IP:port via the server's UDP address-probe endpoint.
+    /// Probes our public reflexive IP:port via a server UDP address-probe endpoint.
+    /// Uses balanced retry slices across the timeout budget so high-RTT WAN links succeed reliably.
     pub async fn probe_public_address(
         &self,
         probe_server: SocketAddr,
@@ -283,20 +582,65 @@ impl MuxSocket {
         self.pending_probes.lock().insert(tx_id, tx);
 
         let req = AddressProbePacket::Request { tx_id }.encode();
-        // Send up to 3 quick retries inside the timeout window in case of initial UDP loss.
         let mut rx = rx;
+        let total_ms = timeout.as_millis().max(240) as u64;
+        let attempt_slices = [
+            Duration::from_millis((total_ms * 28 / 100).max(80)),
+            Duration::from_millis((total_ms * 34 / 100).max(80)),
+            Duration::from_millis((total_ms * 38 / 100).max(80)),
+        ];
         let deadline = tokio::time::Instant::now() + timeout;
-        for attempt in 0..3 {
-            if !self.send_udp_raw(probe_server, req.clone()) {
+        let transport_for_standalone = match probe_server {
+            SocketAddr::V4(_) => Some(Arc::clone(&self.v4_transport)),
+            SocketAddr::V6(_) => self.v6_transport.as_ref().map(Arc::clone),
+        };
+
+        for slice in attempt_slices {
+            if !self.send_udp_raw_slice(probe_server, &req) {
                 self.pending_probes.lock().remove(&tx_id);
                 anyhow::bail!("no UDP transport available for address family of {probe_server}");
             }
-            let wait = Duration::from_millis(250 * (attempt + 1));
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            match tokio::time::timeout(wait.min(remaining), &mut rx).await {
+            let wait = slice.min(remaining);
+
+            // In production, Quinn's Endpoint driver is already polling poll_recv continuously.
+            // If probe_public_address is invoked standalone (before an Endpoint exists), also
+            // drain the direct socket locally while awaiting the oneshot so standalone callers work.
+            if !self.endpoint_polling.load(Ordering::Acquire) {
+                if let Some(ref t) = transport_for_standalone {
+                    if t.supports_direct_poll() {
+                        let slice_deadline = tokio::time::Instant::now() + wait;
+                        let mut tmp = [0u8; 2048];
+                        loop {
+                            let rem =
+                                slice_deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            tokio::select! {
+                                res = &mut rx => {
+                                    return match res {
+                                        Ok(observed) => Ok(observed),
+                                        Err(_) => anyhow::bail!("address probe waiter dropped"),
+                                    };
+                                }
+                                r = t.recv_from(&mut tmp) => {
+                                    if let Ok((n, src)) = r {
+                                        self.handle_udp_rx(&tmp[..n], src);
+                                    }
+                                }
+                                _ = tokio::time::sleep(rem) => break,
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(observed)) => return Ok(observed),
                 Ok(Err(_)) => break,
                 Err(_) => continue,
@@ -306,7 +650,38 @@ impl MuxSocket {
         anyhow::bail!("address probe to {probe_server} timed out")
     }
 
-    /// Spawns a P5 TCP/TLS Relay tunnel for `session_id`.
+    /// Sequential dual-port IPv4 NAT profiler: probes `primary`, then (if `primary` succeeds and
+    /// `secondary` is distinct) probes `secondary` to classify Cone vs SymmetricSequential (with stride)
+    /// vs SymmetricRandom (with ephemeral port range).
+    pub async fn probe_dual_port_v4(
+        &self,
+        primary: SocketAddr,
+        secondary: Option<SocketAddr>,
+        timeout: Duration,
+    ) -> (Option<SocketAddr>, NatMappingKind) {
+        let Ok(first) = self.probe_public_address(primary, timeout).await else {
+            return (None, NatMappingKind::Unknown);
+        };
+        let Some(sec) = secondary.filter(|s| *s != primary && s.is_ipv4()) else {
+            return (Some(first), NatMappingKind::Unknown);
+        };
+        let sec_timeout = timeout.min(Duration::from_millis(650));
+        match self.probe_public_address(sec, sec_timeout).await {
+            Ok(second) => {
+                let nat = NatMappingKind::infer_from_dual_probe(first, second);
+                let chosen = match nat {
+                    NatMappingKind::SymmetricSequential { .. } => second,
+                    _ => first,
+                };
+                (Some(chosen), nat)
+            }
+            Err(_) => (Some(first), NatMappingKind::Unknown),
+        }
+    }
+
+    /// Spawns a P5 TCP/TLS Relay tunnel for `session_id` with batched TLS record writes
+    /// and real channel backpressure notifications.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_tcp_relay_tunnel(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -331,20 +706,20 @@ impl MuxSocket {
             .expect("TLS 1.3 client config");
             let connector = TlsConnector::from(Arc::new(tls_cfg));
 
-            let stream = match tokio::time::timeout(
-                Duration::from_secs(5),
-                TcpStream::connect(relay_tcp_addr),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => {
-                    debug!(?session_id, %relay_tcp_addr, %err, "TCP/TLS relay connect failed");
-                    return;
-                }
-                Err(_) => {
-                    debug!(?session_id, %relay_tcp_addr, "TCP/TLS relay connect timed out");
-                    return;
+            let stream = tokio::select! {
+                _ = shutdown_rx.wait_for(|v| *v) => return,
+                res = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(relay_tcp_addr)) => {
+                    match res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
+                            debug!(?session_id, %relay_tcp_addr, %err, "TCP/TLS relay connect failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(?session_id, %relay_tcp_addr, "TCP/TLS relay connect timed out");
+                            return;
+                        }
+                    }
                 }
             };
             let _ = stream.set_nodelay(true);
@@ -360,7 +735,6 @@ impl MuxSocket {
 
             let (mut reader, mut writer) = tokio::io::split(tls_stream);
 
-            // Bind session on TCP/TLS relay
             let bind_hdr = RelayHeader {
                 kind: RelayKind::Bind,
                 flags: 0,
@@ -390,16 +764,38 @@ impl MuxSocket {
                 _ => return,
             }
 
+            if *shutdown_rx.borrow() {
+                return;
+            }
+
             debug!(?session_id, %relay_tcp_addr, "P5 TCP/TLS relay tunnel bound");
-            let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+            let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(P5_CHANNEL_CAPACITY);
             mux.path_manager.attach_tcp_relay(session_id, out_tx);
 
+            let mux_w = Arc::clone(&mux);
             let writer_task = tokio::spawn(async move {
-                while let Some(frame) = out_rx.recv().await {
-                    if write_tcp_relay_frame(&mut writer, &frame).await.is_err() {
+                let mut batch = Vec::with_capacity(MAX_TLS_BATCH_BYTES);
+                while let Some(first) = out_rx.recv().await {
+                    batch.clear();
+                    if append_tcp_relay_frame(&mut batch, &first).is_err() {
+                        continue;
+                    }
+                    // Coalesce all immediately queued frames up to ~16 KiB into a single TLS 1.3 record.
+                    while batch.len() < MAX_TLS_BATCH_BYTES {
+                        match out_rx.try_recv() {
+                            Ok(next) => {
+                                let _ = append_tcp_relay_frame(&mut batch, &next);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    // Channel now has space — wake Quinn if it was backpressured on P5!
+                    mux_w.clear_backpressure(BP_TCP);
+                    if writer.write_all(&batch).await.is_err() || writer.flush().await.is_err() {
                         break;
                     }
                 }
+                mux_w.clear_backpressure(BP_TCP);
             });
 
             loop {
@@ -416,10 +812,13 @@ impl MuxSocket {
 
             writer_task.abort();
             mux.path_manager.detach_tcp_relay(session_id);
+            mux.clear_backpressure(BP_TCP);
+            debug!(?session_id, %relay_tcp_addr, "P5 TCP/TLS relay tunnel closed");
         });
     }
 
-    fn handle_udp_rx(&self, data: &[u8], src: SocketAddr) {
+    /// Handles control-plane UDP packets (`AddressProbe`, `PathControl`) in-place.
+    fn handle_control_udp_rx(&self, data: &[u8], src: SocketAddr) {
         match classify_packet(data) {
             DemuxKind::AddressProbe => {
                 if let Ok(AddressProbePacket::Response { tx_id, observed }) =
@@ -444,6 +843,28 @@ impl MuxSocket {
                 let route = PathRoute::DirectUdp { remote: src };
                 self.dispatch_path_control(sid, route, pkt);
             }
+            _ => {}
+        }
+    }
+
+    fn handle_relayed_control(&self, session_id: SessionId, route: PathRoute, payload: &[u8]) {
+        let Some(key) = self.path_manager.session_key(session_id) else {
+            return;
+        };
+        if let Ok(pkt) = PathControlPacket::decode_and_verify(payload, &key) {
+            if pkt.session_id == session_id {
+                self.dispatch_path_control(session_id, route, pkt);
+            }
+        }
+    }
+
+    /// Fallback UDP RX handler used by non-direct-poll simulators, Birthday socket injection,
+    /// and rare mixed GRO buffers. Pushes QUIC packets into the pre-allocated `FixedQuicRing`.
+    fn handle_udp_rx(&self, data: &[u8], src: SocketAddr) {
+        match classify_packet(data) {
+            DemuxKind::AddressProbe | DemuxKind::PathControl => {
+                self.handle_control_udp_rx(data, src);
+            }
             DemuxKind::UdpRelay => {
                 let Ok((hdr, payload)) = decode_udp_relay_packet(data) else {
                     return;
@@ -451,6 +872,10 @@ impl MuxSocket {
                 match hdr.kind {
                     RelayKind::BindAck => {
                         self.path_manager.mark_udp_relay_bound(hdr.session_id);
+                        if let Some(observed) = decode_observed_addr(payload) {
+                            self.path_manager
+                                .record_relay_observed_addr(hdr.session_id, observed);
+                        }
                         trace!(session = ?hdr.session_id, %src, "P4 UDP relay bound");
                     }
                     RelayKind::Data => {
@@ -461,12 +886,19 @@ impl MuxSocket {
                 }
             }
             DemuxKind::Quic => {
-                if let Some((sid, virtual_addr)) =
-                    self.path_manager.lookup_session_by_remote_udp(src)
-                {
-                    self.path_manager
-                        .on_quic_rx(sid, PathRoute::DirectUdp { remote: src });
-                    self.deliver_quic_packet(virtual_addr, data.to_vec());
+                let hot = self.path_manager.load_hot_routes();
+                if let Some(entry) = hot.lookup_direct_rx(src) {
+                    let now_ms = self.path_manager.coarse_now_ms();
+                    entry.stats.record_rx(now_ms);
+                    let sid = entry.session_id;
+                    let vaddr = entry.rx_virtual_addr;
+                    let needs_fb = entry.needs_fallback_route;
+                    drop(hot);
+                    if needs_fb {
+                        self.path_manager
+                            .record_fallback_rx_route(sid, PathRoute::DirectUdp { remote: src });
+                    }
+                    self.deliver_quic_slice(vaddr, data);
                 } else {
                     trace!(%src, len = data.len(), "dropped QUIC packet from unknown direct peer");
                 }
@@ -478,19 +910,32 @@ impl MuxSocket {
     fn handle_relayed_payload(&self, session_id: SessionId, route: PathRoute, payload: &[u8]) {
         match classify_packet(payload) {
             DemuxKind::PathControl => {
-                let Some(key) = self.path_manager.session_key(session_id) else {
-                    return;
-                };
-                if let Ok(pkt) = PathControlPacket::decode_and_verify(payload, &key) {
-                    if pkt.session_id == session_id {
-                        self.dispatch_path_control(session_id, route, pkt);
-                    }
-                }
+                self.handle_relayed_control(session_id, route, payload);
             }
             DemuxKind::Quic => {
-                if let Some(virtual_addr) = self.path_manager.virtual_addr_for_session(session_id) {
-                    self.path_manager.on_quic_rx(session_id, route);
-                    self.deliver_quic_packet(virtual_addr, payload.to_vec());
+                let hot = self.path_manager.load_hot_routes();
+                if let Some(entry) = hot.lookup_relay_rx(&session_id) {
+                    let now_ms = self.path_manager.coarse_now_ms();
+                    match route {
+                        PathRoute::UdpRelay { .. } => {
+                            if let Some(ref s) = entry.udp_relay_stats {
+                                s.record_rx(now_ms);
+                            }
+                        }
+                        PathRoute::TcpTlsRelay => {
+                            if let Some(ref s) = entry.tcp_relay_stats {
+                                s.record_rx(now_ms);
+                            }
+                        }
+                        PathRoute::DirectUdp { .. } => {}
+                    }
+                    let vaddr = entry.rx_virtual_addr;
+                    let needs_fb = entry.needs_fallback_route;
+                    drop(hot);
+                    if needs_fb {
+                        self.path_manager.record_fallback_rx_route(session_id, route);
+                    }
+                    self.deliver_quic_slice(vaddr, payload);
                 }
             }
             _ => {}
@@ -505,9 +950,9 @@ impl MuxSocket {
     ) {
         match pkt.kind {
             PathControlKind::PunchPing => {
-                self.path_manager
+                let triggered = self
+                    .path_manager
                     .on_punch_ping(session_id, route, pkt.priority);
-                // Immediately echo PunchPong back over the exact same route.
                 if let Some((key, relay, _)) = self.path_manager.paths_for_probe(session_id) {
                     let pong = PathControlPacket {
                         kind: PathControlKind::PunchPong,
@@ -521,8 +966,26 @@ impl MuxSocket {
                         nonce: pkt.nonce,
                         timestamp_ms: pkt.timestamp_ms,
                     };
-                    let bytes = pong.encode_signed(&key).to_vec();
-                    self.send_via_route(session_id, route, &relay, bytes);
+                    let bytes = pong.encode_signed(&key);
+                    self.send_via_route_slice(session_id, route, &relay, &bytes);
+
+                    if let Some((trig_path_id, trig_prio)) = triggered {
+                        let rev_nonce: u64 = rand::random();
+                        let rev_ping = PathControlPacket {
+                            kind: PathControlKind::PunchPing,
+                            priority: trig_prio,
+                            session_id,
+                            path_id: trig_path_id,
+                            nonce: rev_nonce,
+                            timestamp_ms: pkt.timestamp_ms,
+                        };
+                        let rev_bytes = rev_ping.encode_signed(&key);
+                        if self.send_via_route_slice(session_id, route, &relay, &rev_bytes) {
+                            self.path_manager
+                                .record_ping_sent(session_id, trig_path_id, rev_nonce);
+                            trace!(?session_id, trig_path_id, ?route, "sent ICE triggered PunchPing");
+                        }
+                    }
                 }
             }
             PathControlKind::PunchPong => {
@@ -533,15 +996,28 @@ impl MuxSocket {
         }
     }
 
-    pub fn send_via_route(
+    pub fn send_via_route_slice(
         &self,
         session_id: SessionId,
         route: PathRoute,
         relay: &crate::path_manager::RelayRuntime,
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> bool {
         match route {
-            PathRoute::DirectUdp { remote } => self.send_udp_raw(remote, payload),
+            PathRoute::DirectUdp { remote } => {
+                if remote.is_ipv4() && self.has_session_direct.load(Ordering::Relaxed) {
+                    let list = self.session_direct_transports.load();
+                    if let Some(ov) = list.iter().find(|e| e.session_id == session_id) {
+                        return Self::send_control_via_transport(
+                            ov.transport.as_ref(),
+                            ov.fallback_tx.as_ref(),
+                            remote,
+                            payload,
+                        );
+                    }
+                }
+                self.send_udp_raw_slice(remote, payload)
+            }
             PathRoute::UdpRelay { relay_addr } => {
                 let hdr = RelayHeader {
                     kind: RelayKind::Data,
@@ -551,72 +1027,454 @@ impl MuxSocket {
                     auth_tag: relay.auth_tag,
                     expires_unix_sec: relay.expires_unix_sec,
                 };
-                self.send_udp_relay(relay_addr, &hdr, &payload)
+                self.send_udp_relay(relay_addr, &hdr, payload)
             }
             PathRoute::TcpTlsRelay => match &relay.tcp_tx {
-                Some(tx) => tx.try_send(payload).is_ok(),
+                Some(tx) => tx.try_send(payload.to_vec()).is_ok(),
                 None => false,
             },
         }
     }
 
-    fn deliver_quic_packet(&self, virtual_peer: SocketAddr, packet: Vec<u8>) {
-        let mut q = self.inbound_quic.lock();
-        if q.packets.len() < 4096 {
-            q.packets.push_back((virtual_peer, packet));
+    pub fn send_via_route(
+        &self,
+        session_id: SessionId,
+        route: PathRoute,
+        relay: &crate::path_manager::RelayRuntime,
+        payload: Vec<u8>,
+    ) -> bool {
+        self.send_via_route_slice(session_id, route, relay, &payload)
+    }
+
+    fn deliver_quic_slice(&self, virtual_peer: SocketAddr, packet: &[u8]) {
+        let waker = {
+            let mut ring = self.inbound_ring.lock();
+            let w = ring.push_slice(virtual_peer, packet);
+            self.ring_len.store(ring.len, Ordering::Release);
+            w
+        };
+        if let Some(w) = waker {
+            w.wake();
         }
-        if let Some(waker) = q.waker.take() {
-            waker.wake();
+    }
+
+    /// Zero-copy batched direct-poll receive loop for a production OS `UdpTransport`.
+    fn poll_direct_transport(
+        &self,
+        cx: &mut Context<'_>,
+        transport: &dyn UdpTransport,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+        count: &mut usize,
+        max: usize,
+    ) -> io::Result<()> {
+        while *count < max {
+            let base = *count;
+            let n = match transport.poll_recv_direct(cx, &mut bufs[base..max], &mut meta[base..max])
+            {
+                Poll::Ready(Ok(0)) => break,
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(e)) => {
+                    if *count > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+                Poll::Pending => break,
+            };
+
+            let hot = self.path_manager.load_hot_routes();
+            let now_ms = self.path_manager.coarse_now_ms();
+            let mut write_idx = base;
+
+            for i in 0..n {
+                let src_idx = base + i;
+                let m = meta[src_idx];
+                if m.len == 0 {
+                    continue;
+                }
+
+                // GRO coalesced multi-datagram buffer check
+                if m.stride > 0 && m.len > m.stride {
+                    let all_quic = {
+                        let slice = &bufs[src_idx][..m.len];
+                        (0..m.len)
+                            .step_by(m.stride)
+                            .all(|off| matches!(classify_packet(&slice[off..]), DemuxKind::Quic))
+                    };
+                    if all_quic {
+                        if let Some(entry) = hot.lookup_direct_rx(m.addr) {
+                            let segs = m.len.div_ceil(m.stride) as u64;
+                            entry.stats.rx_packets.fetch_add(segs, Ordering::Relaxed);
+                            entry.stats.last_rx_ms.store(now_ms, Ordering::Relaxed);
+                            if entry.needs_fallback_route {
+                                self.path_manager.record_fallback_rx_route(
+                                    entry.session_id,
+                                    PathRoute::DirectUdp { remote: m.addr },
+                                );
+                            }
+                            if write_idx != src_idx {
+                                copy_between_io_slices(bufs, src_idx, 0..m.len, write_idx);
+                            }
+                            meta[write_idx] = RecvMeta {
+                                addr: entry.rx_virtual_addr,
+                                len: m.len,
+                                stride: m.stride,
+                                ecn: m.ecn,
+                                dst_ip: Some(self.virtual_local.ip()),
+                            };
+                            write_idx += 1;
+                        }
+                    } else {
+                        // Mixed/relayed GRO buffer: demux each segment cleanly.
+                        let mut off = 0;
+                        while off < m.len {
+                            let end = (off + m.stride).min(m.len);
+                            self.handle_udp_rx(&bufs[src_idx][off..end], m.addr);
+                            off = end;
+                        }
+                    }
+                    continue;
+                }
+
+                // Single datagram zero-copy demux
+                let kind = classify_packet(&bufs[src_idx][..m.len]);
+                match kind {
+                    DemuxKind::Quic => {
+                        if let Some(entry) = hot.lookup_direct_rx(m.addr) {
+                            entry.stats.record_rx(now_ms);
+                            if entry.needs_fallback_route {
+                                self.path_manager.record_fallback_rx_route(
+                                    entry.session_id,
+                                    PathRoute::DirectUdp { remote: m.addr },
+                                );
+                            }
+                            if write_idx != src_idx {
+                                copy_between_io_slices(bufs, src_idx, 0..m.len, write_idx);
+                            }
+                            meta[write_idx] = RecvMeta {
+                                addr: entry.rx_virtual_addr,
+                                len: m.len,
+                                stride: m.len,
+                                ecn: m.ecn,
+                                dst_ip: Some(self.virtual_local.ip()),
+                            };
+                            write_idx += 1;
+                        } else {
+                            trace!(
+                                src = %m.addr,
+                                len = m.len,
+                                "dropped QUIC packet from unknown direct peer"
+                            );
+                        }
+                    }
+                    DemuxKind::UdpRelay => {
+                        let parsed = decode_udp_relay_packet(&bufs[src_idx][..m.len])
+                            .map(|(hdr, p)| (hdr, classify_packet(p)));
+                        if let Ok((hdr, inner_kind)) = parsed {
+                            match hdr.kind {
+                                RelayKind::BindAck => {
+                                    self.path_manager.mark_udp_relay_bound(hdr.session_id);
+                                    if let Some(observed) =
+                                        decode_observed_addr(&bufs[src_idx][RELAY_HEADER_LEN..m.len])
+                                    {
+                                        self.path_manager
+                                            .record_relay_observed_addr(hdr.session_id, observed);
+                                    }
+                                    trace!(session = ?hdr.session_id, src = %m.addr, "P4 UDP relay bound");
+                                }
+                                RelayKind::Data => match inner_kind {
+                                    DemuxKind::Quic => {
+                                        if let Some(entry) = hot.lookup_relay_rx(&hdr.session_id) {
+                                            if let Some(ref s) = entry.udp_relay_stats {
+                                                s.record_rx(now_ms);
+                                            }
+                                            if entry.needs_fallback_route {
+                                                self.path_manager.record_fallback_rx_route(
+                                                    hdr.session_id,
+                                                    PathRoute::UdpRelay { relay_addr: m.addr },
+                                                );
+                                            }
+                                            let payload_len = m.len - RELAY_HEADER_LEN;
+                                            if write_idx == src_idx {
+                                                // In-place memmove to strip 48B RelayHeader (ZERO allocation!)
+                                                bufs[src_idx]
+                                                    .copy_within(RELAY_HEADER_LEN..m.len, 0);
+                                            } else {
+                                                copy_between_io_slices(
+                                                    bufs,
+                                                    src_idx,
+                                                    RELAY_HEADER_LEN..m.len,
+                                                    write_idx,
+                                                );
+                                            }
+                                            meta[write_idx] = RecvMeta {
+                                                addr: entry.rx_virtual_addr,
+                                                len: payload_len,
+                                                stride: payload_len,
+                                                ecn: m.ecn,
+                                                dst_ip: Some(self.virtual_local.ip()),
+                                            };
+                                            write_idx += 1;
+                                        }
+                                    }
+                                    DemuxKind::PathControl => {
+                                        self.handle_relayed_control(
+                                            hdr.session_id,
+                                            PathRoute::UdpRelay { relay_addr: m.addr },
+                                            &bufs[src_idx][RELAY_HEADER_LEN..m.len],
+                                        );
+                                    }
+                                    _ => {}
+                                },
+                                RelayKind::Bind => {}
+                            }
+                        }
+                    }
+                    DemuxKind::AddressProbe | DemuxKind::PathControl => {
+                        self.handle_control_udp_rx(&bufs[src_idx][..m.len], m.addr);
+                    }
+                    DemuxKind::Unknown(_) => {}
+                }
+            }
+
+            *count = write_idx;
         }
+        Ok(())
+    }
+
+    fn send_quic_direct(
+        &self,
+        transport: &dyn UdpTransport,
+        fallback_tx: Option<&mpsc::Sender<(SocketAddr, Vec<u8>)>>,
+        bp_bit: u8,
+        remote: SocketAddr,
+        transmit: &Transmit<'_>,
+    ) -> io::Result<()> {
+        let out_tx = Transmit {
+            destination: remote,
+            ecn: transmit.ecn,
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: None,
+        };
+        if let Some(res) = transport.try_send_transmit(&out_tx) {
+            return match res {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.mark_backpressure(bp_bit);
+                    Err(e)
+                }
+                Err(_) => Ok(()),
+            };
+        }
+
+        // Non-GSO / simulated transport fallback: split GSO batch into individual datagrams
+        let seg_size = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len())
+            .max(1);
+        for seg in transmit.contents.chunks(seg_size) {
+            if let Some(res) = transport.try_send_to(seg, remote) {
+                match res {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        self.mark_backpressure(bp_bit);
+                        return Err(e);
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if let Some(tx) = fallback_tx {
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send((remote, seg.to_vec()))
+                {
+                    self.mark_backpressure(BP_SIM);
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_quic_udp_relay(
+        &self,
+        relay_addr: SocketAddr,
+        hdr: &RelayHeader,
+        transmit: &Transmit<'_>,
+    ) -> io::Result<()> {
+        let (transport, fallback_tx, bp_bit) = match relay_addr {
+            SocketAddr::V4(_) => (self.v4_transport.as_ref(), self.v4_tx.as_ref(), BP_V4),
+            SocketAddr::V6(_) => match &self.v6_transport {
+                Some(t) => (t.as_ref(), self.v6_tx.as_ref(), BP_V6),
+                None => return Ok(()),
+            },
+        };
+
+        let mut stack_buf = [0u8; RELAY_HEADER_LEN + MAX_DATAGRAM_PAYLOAD];
+        let seg_size = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len())
+            .max(1);
+        for seg in transmit.contents.chunks(seg_size) {
+            let Ok(total) = encode_udp_relay_into(hdr, seg, &mut stack_buf) else {
+                continue;
+            };
+            let out_tx = Transmit {
+                destination: relay_addr,
+                ecn: transmit.ecn,
+                contents: &stack_buf[..total],
+                segment_size: None,
+                src_ip: None,
+            };
+            if let Some(res) = transport.try_send_transmit(&out_tx) {
+                match res {
+                    Ok(()) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        self.mark_backpressure(bp_bit);
+                        return Err(e);
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if let Some(tx) = fallback_tx {
+                if let Err(mpsc::error::TrySendError::Full(_)) =
+                    tx.try_send((relay_addr, stack_buf[..total].to_vec()))
+                {
+                    self.mark_backpressure(BP_SIM);
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 #[derive(Debug)]
-struct MuxPoller;
+struct MuxPoller {
+    mux: Arc<MuxSocket>,
+}
 
 impl UdpPoller for MuxPoller {
-    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mask = self.mux.backpressure_mask.load(Ordering::Acquire);
+        if mask == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        if (mask & BP_V4) != 0 {
+            ready!(self.mux.v4_transport.poll_send_ready(cx))?;
+            self.mux.backpressure_mask.fetch_and(!BP_V4, Ordering::AcqRel);
+        }
+
+        if (mask & BP_V6) != 0 {
+            if let Some(ref v6) = self.mux.v6_transport {
+                ready!(v6.poll_send_ready(cx))?;
+            }
+            self.mux.backpressure_mask.fetch_and(!BP_V6, Ordering::AcqRel);
+        }
+
+        if (mask & BP_PROMOTED) != 0 {
+            let promoted = self.mux.session_direct_transports.load();
+            for entry in promoted.iter() {
+                if entry.transport.supports_direct_poll() {
+                    ready!(entry.transport.poll_send_ready(cx))?;
+                }
+            }
+            self.mux
+                .backpressure_mask
+                .fetch_and(!BP_PROMOTED, Ordering::AcqRel);
+        }
+
+        if (mask & (BP_TCP | BP_SIM)) != 0 {
+            let mut waker_slot = self.mux.tx_backpressure_waker.lock();
+            if (self.mux.backpressure_mask.load(Ordering::Acquire) & (BP_TCP | BP_SIM)) != 0 {
+                *waker_slot = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        }
+
         Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncUdpSocket for MuxSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(MuxPoller)
+        Box::pin(MuxPoller { mux: self })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let Some((sid, route, relay)) = self.path_manager.resolve_outbound(transmit.destination)
-        else {
+        let hot = self.path_manager.load_hot_routes();
+        let Some(entry) = hot.resolve_outbound(transmit.destination) else {
             // No route ready yet — QUIC will naturally retransmit after pacing/PTO.
             return Ok(());
         };
-        match route {
+        entry.record_tx(self.path_manager.coarse_now_ms());
+
+        match entry.route {
             PathRoute::DirectUdp { remote } => {
-                let _ = self.send_udp_raw_slice(remote, transmit.contents);
-            }
-            PathRoute::UdpRelay { relay_addr } => {
-                if let Some(relay) = relay {
-                    let hdr = RelayHeader {
-                        kind: RelayKind::Data,
-                        flags: 0,
-                        session_id: sid,
-                        role: relay.role,
-                        auth_tag: relay.auth_tag,
-                        expires_unix_sec: relay.expires_unix_sec,
-                    };
-                    let _ = self.send_udp_relay(relay_addr, &hdr, transmit.contents);
-                }
-            }
-            PathRoute::TcpTlsRelay => {
-                if let Some(relay) = relay {
-                    if let Some(ref tx) = relay.tcp_tx {
-                        let _ = tx.try_send(transmit.contents.to_vec());
+                if remote.is_ipv4() && self.has_session_direct.load(Ordering::Relaxed) {
+                    let list = self.session_direct_transports.load();
+                    if let Some(ov) = list.iter().find(|e| e.session_id == entry.session_id) {
+                        return self.send_quic_direct(
+                            ov.transport.as_ref(),
+                            ov.fallback_tx.as_ref(),
+                            BP_PROMOTED,
+                            remote,
+                            transmit,
+                        );
                     }
                 }
+                match remote {
+                    SocketAddr::V4(_) => self.send_quic_direct(
+                        self.v4_transport.as_ref(),
+                        self.v4_tx.as_ref(),
+                        BP_V4,
+                        remote,
+                        transmit,
+                    ),
+                    SocketAddr::V6(_) => match &self.v6_transport {
+                        Some(t) => self.send_quic_direct(
+                            t.as_ref(),
+                            self.v6_tx.as_ref(),
+                            BP_V6,
+                            remote,
+                            transmit,
+                        ),
+                        None => Ok(()),
+                    },
+                }
+            }
+            PathRoute::UdpRelay { relay_addr } => {
+                let hdr = RelayHeader {
+                    kind: RelayKind::Data,
+                    flags: 0,
+                    session_id: entry.session_id,
+                    role: entry.relay_meta.role,
+                    auth_tag: entry.relay_meta.auth_tag,
+                    expires_unix_sec: entry.relay_meta.expires_unix_sec,
+                };
+                self.send_quic_udp_relay(relay_addr, &hdr, transmit)
+            }
+            PathRoute::TcpTlsRelay => {
+                if let Some(ref tx) = entry.tcp_tx {
+                    let seg_size = transmit
+                        .segment_size
+                        .unwrap_or(transmit.contents.len())
+                        .max(1);
+                    for seg in transmit.contents.chunks(seg_size) {
+                        match tx.try_send(seg.to_vec()) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                self.mark_backpressure(BP_TCP);
+                                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     fn poll_recv(
@@ -625,29 +1483,109 @@ impl AsyncUdpSocket for MuxSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut q = self.inbound_quic.lock();
-        if q.packets.is_empty() {
-            q.waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
-        let mut count = 0;
+        self.endpoint_polling.store(true, Ordering::Relaxed);
         let max = bufs.len().min(meta.len());
-        while count < max {
-            let Some((peer_addr, pkt)) = q.packets.pop_front() else {
-                break;
-            };
-            let n = pkt.len().min(bufs[count].len());
-            bufs[count][..n].copy_from_slice(&pkt[..n]);
-            meta[count] = RecvMeta {
-                addr: peer_addr,
-                len: n,
-                stride: n,
-                ecn: None,
-                dst_ip: Some(self.virtual_local.ip()),
-            };
-            count += 1;
+        if max == 0 {
+            return Poll::Ready(Ok(0));
         }
-        Poll::Ready(Ok(count))
+
+        let mut count = 0usize;
+
+        // 1. Drain fixed-slot ring buffer first (P5 TCP relay & simulated transports).
+        // Zero lock overhead on production direct UDP / P4 UDP relay paths when ring_len == 0!
+        if self.ring_len.load(Ordering::Acquire) > 0 {
+            let mut ring = self.inbound_ring.lock();
+            while count < max {
+                let Some((peer_addr, n)) = ring.pop_into(&mut bufs[count]) else {
+                    break;
+                };
+                meta[count] = RecvMeta {
+                    addr: peer_addr,
+                    len: n,
+                    stride: n,
+                    ecn: None,
+                    dst_ip: Some(self.virtual_local.ip()),
+                };
+                count += 1;
+            }
+            self.ring_len.store(ring.len, Ordering::Release);
+        }
+
+        // 2. Direct zero-copy batched poll of production OS IPv4 UDP socket
+        if count < max && self.v4_transport.supports_direct_poll() {
+            if let Err(e) = self.poll_direct_transport(
+                cx,
+                self.v4_transport.as_ref(),
+                bufs,
+                meta,
+                &mut count,
+                max,
+            ) {
+                return Poll::Ready(Err(e));
+            }
+        }
+
+        // 3. Direct zero-copy batched poll of production OS IPv6 UDP socket
+        if count < max {
+            if let Some(ref v6) = self.v6_transport {
+                if v6.supports_direct_poll() {
+                    if let Err(e) =
+                        self.poll_direct_transport(cx, v6.as_ref(), bufs, meta, &mut count, max)
+                    {
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+        }
+
+        // 4. Direct zero-copy batched poll of any promoted Birthday ephemeral OS sockets
+        if count < max && self.has_session_direct.load(Ordering::Relaxed) {
+            let promoted = self.session_direct_transports.load();
+            for entry in promoted.iter() {
+                if count >= max {
+                    break;
+                }
+                if entry.transport.supports_direct_poll() {
+                    if let Err(e) = self.poll_direct_transport(
+                        cx,
+                        entry.transport.as_ref(),
+                        bufs,
+                        meta,
+                        &mut count,
+                        max,
+                    ) {
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+        }
+
+        if count > 0 {
+            return Poll::Ready(Ok(count));
+        }
+
+        // Register waker on the ring buffer (re-checking under lock to prevent lost-wakeup races
+        // with concurrent P5 TCP relay RX, simulator pumps, or newly promoted sockets).
+        let mut ring = self.inbound_ring.lock();
+        if ring.len > 0 {
+            while count < max {
+                let Some((peer_addr, n)) = ring.pop_into(&mut bufs[count]) else {
+                    break;
+                };
+                meta[count] = RecvMeta {
+                    addr: peer_addr,
+                    len: n,
+                    stride: n,
+                    ecn: None,
+                    dst_ip: Some(self.virtual_local.ip()),
+                };
+                count += 1;
+            }
+            self.ring_len.store(ring.len, Ordering::Release);
+            return Poll::Ready(Ok(count));
+        }
+        ring.waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -655,14 +1593,107 @@ impl AsyncUdpSocket for MuxSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        1
+        self.v4_transport.max_transmit_segments()
     }
 
     fn max_receive_segments(&self) -> usize {
-        1
+        self.v4_transport.max_receive_segments()
     }
 
     fn may_fragment(&self) -> bool {
-        false
+        self.v4_transport.may_fragment()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_quic_ring_reuses_slots_without_reallocation() {
+        let mut ring = FixedQuicRing::new(4);
+        let peer: SocketAddr = "198.18.0.2:20000".parse().unwrap();
+        let initial_ptrs: Vec<*const u8> = ring.slots.iter().map(|s| s.data.as_ptr()).collect();
+
+        let mut out = [0u8; 256];
+        for round in 0..32u8 {
+            let payload = [round; 128];
+            let _ = ring.push_slice(peer, &payload);
+            let (p, n) = ring.pop_into(&mut out).expect("slot");
+            assert_eq!(p, peer);
+            assert_eq!(n, 128);
+            assert_eq!(&out[..n], &payload);
+        }
+
+        // Underlying Vec buffers must stay at their exact pre-allocated heap addresses.
+        let after_ptrs: Vec<*const u8> = ring.slots.iter().map(|s| s.data.as_ptr()).collect();
+        assert_eq!(initial_ptrs, after_ptrs);
+    }
+
+    #[tokio::test]
+    async fn mux_socket_propagates_would_block_and_poller_wakes_on_capacity() {
+        use crate::path_manager::RelayRuntime;
+        use crate::transport::RealUdpTransport;
+        use p2p_proto::crypto::SessionKey;
+        use std::future::poll_fn;
+
+        let pm = PathManager::new(Duration::from_secs(3));
+        let v4 = RealUdpTransport::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let mux = MuxSocket::new(v4, None, Arc::clone(&pm)).unwrap();
+
+        let sid = SessionId::random();
+        let key = SessionKey::random();
+        let (tcp_tx, mut tcp_rx) = mpsc::channel::<Vec<u8>>(1);
+        let relay = RelayRuntime {
+            role: RelayRole::Initiator,
+            auth_tag: [0u8; 16],
+            expires_unix_sec: 9_999_999_999,
+            relay_udp_addr: None,
+            relay_tcp_addr: Some("127.0.0.1:4433".parse().unwrap()),
+            udp_bound: false,
+            tcp_bound: true,
+            tcp_tx: Some(tcp_tx),
+        };
+        let reg = pm.register_session(
+            sid,
+            key,
+            true,
+            NatMappingKind::Unknown,
+            NatMappingKind::Unknown,
+            &[],
+            &[],
+            relay,
+        );
+        pm.on_punch_pong(sid, PathRoute::TcpTlsRelay, 1);
+
+        let tx1 = Transmit {
+            destination: reg.virtual_addr,
+            ecn: None,
+            contents: b"\x40pkt1",
+            segment_size: None,
+            src_ip: None,
+        };
+        // First send fills the 1-slot channel
+        assert!(mux.try_send(&tx1).is_ok());
+
+        // Second send MUST propagate genuine io::ErrorKind::WouldBlock (never silently drop!)
+        let err = mux.try_send(&tx1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // MuxPoller MUST return Poll::Pending while backpressured
+        let mut poller = Arc::clone(&mux).create_io_poller();
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
+
+        // Drain channel and clear backpressure -> MuxPoller immediately becomes Ready!
+        let _ = tcp_rx.recv().await.unwrap();
+        mux.clear_backpressure(BP_TCP);
+        poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
+        assert!(mux.try_send(&tx1).is_ok());
     }
 }

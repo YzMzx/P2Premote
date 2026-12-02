@@ -87,6 +87,83 @@ impl PartialOrd for PathPriority {
     }
 }
 
+/// Detected IPv4 NAT external-port mapping behavior (RFC 4787 / dual-port probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NatMappingKind {
+    /// Not yet probed or only a single probe endpoint responded.
+    #[default]
+    Unknown,
+    /// Endpoint-Independent Mapping (Cone NAT or direct public host):
+    /// external IP:port stays identical across different remote endpoints.
+    EndpointIndependent,
+    /// Endpoint-Dependent Mapping (Symmetric NAT) with predictable linear port stride.
+    SymmetricSequential {
+        /// Observed signed port delta per new destination (typically +1..+16).
+        stride: i16,
+        /// Most recently observed external port at the time of probing.
+        last_port: u16,
+    },
+    /// Endpoint-Dependent Mapping (Symmetric NAT) with random/unpredictable port allocation.
+    SymmetricRandom {
+        /// Inferred ephemeral port allocation lower bound.
+        range_min: u16,
+        /// Inferred ephemeral port allocation upper bound.
+        range_max: u16,
+    },
+}
+
+impl NatMappingKind {
+    pub const fn is_cone(self) -> bool {
+        matches!(self, Self::EndpointIndependent)
+    }
+
+    pub const fn is_symmetric(self) -> bool {
+        matches!(
+            self,
+            Self::SymmetricSequential { .. } | Self::SymmetricRandom { .. }
+        )
+    }
+
+    /// Infer NAT mapping behavior from sequential probes to two distinct remote UDP endpoints
+    /// (`first` probed before `second` from the exact same local UDP socket).
+    pub fn infer_from_dual_probe(first: SocketAddr, second: SocketAddr) -> Self {
+        if first == second {
+            return Self::EndpointIndependent;
+        }
+        if first.ip() == second.ip() {
+            let delta = second.port() as i32 - first.port() as i32;
+            if delta != 0 && delta.abs() <= 16 {
+                return Self::SymmetricSequential {
+                    stride: delta as i16,
+                    last_port: second.port(),
+                };
+            }
+            let lo = first.port().min(second.port());
+            let hi = first.port().max(second.port());
+            let (range_min, range_max) = if lo >= 49152 && hi > 60999 {
+                (49152, 65535)
+            } else if lo >= 32768 && hi <= 60999 {
+                (32768, 60999)
+            } else if lo >= 32768 {
+                (32768, 65535)
+            } else if lo >= 10000 {
+                (10000, 65535)
+            } else {
+                (1024, 65535)
+            };
+            return Self::SymmetricRandom {
+                range_min,
+                range_max,
+            };
+        }
+        Self::SymmetricRandom {
+            range_min: 1024,
+            range_max: 65535,
+        }
+    }
+}
+
 /// A reachable network candidate exchanged during signaling.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Candidate {

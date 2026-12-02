@@ -1,8 +1,11 @@
 use crate::ServerStats;
 use p2p_proto::crypto::{unix_timestamp_secs, verify_relay_auth_tag, SessionId};
+use p2p_proto::probe::AddressProbePacket;
 use p2p_proto::relay::{
-    decode_udp_relay_packet, encode_udp_relay_packet, RelayHeader, RelayKind, RelayRole,
+    decode_udp_relay_packet, encode_observed_addr, encode_udp_relay_packet, RelayHeader, RelayKind,
+    RelayRole,
 };
+use p2p_proto::MAGIC_ADDR_PROBE;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -59,6 +62,23 @@ pub async fn run_udp_relay(
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+                // Also answer AddressProbe (0x10) on the UDP relay port so clients get free
+                // dual-port NAT mapping & stride detection without opening an extra firewall port.
+                if buf.first() == Some(&MAGIC_ADDR_PROBE) {
+                    if let Ok(AddressProbePacket::Request { tx_id }) =
+                        AddressProbePacket::decode(&buf[..n])
+                    {
+                        let resp = AddressProbePacket::Response {
+                            tx_id,
+                            observed: src,
+                        };
+                        let _ = socket.send_to(&resp.encode(), src).await;
+                        stats.addr_probes_answered.fetch_add(1, Ordering::Relaxed);
+                        trace!(%src, tx_id, "answered secondary address probe on relay_udp port");
+                    }
+                    continue;
+                }
+
                 let (hdr, payload) = match decode_udp_relay_packet(&buf[..n]) {
                     Ok(v) => v,
                     Err(_) => continue,
@@ -96,7 +116,8 @@ pub async fn run_udp_relay(
                             auth_tag: hdr.auth_tag,
                             expires_unix_sec: hdr.expires_unix_sec,
                         };
-                        if let Ok(encoded) = encode_udp_relay_packet(&ack, &[]) {
+                        let obs_payload = encode_observed_addr(src);
+                        if let Ok(encoded) = encode_udp_relay_packet(&ack, &obs_payload) {
                             let _ = socket.send_to(&encoded, src).await;
                             stats.udp_relay_binds.fetch_add(1, Ordering::Relaxed);
                             trace!(session = ?hdr.session_id, role = ?hdr.role, %src, "UDP relay bind");

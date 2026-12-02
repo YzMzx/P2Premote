@@ -3,6 +3,7 @@ use crate::{
     ProtoError, MAGIC_UDP_RELAY, MAX_DATAGRAM_PAYLOAD, MAX_TCP_RELAY_FRAME, PROTO_VERSION,
 };
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const RELAY_HEADER_LEN: usize = 48;
@@ -113,6 +114,31 @@ impl RelayHeader {
     }
 }
 
+/// Zero-allocation encoder that writes the 48-byte `RelayHeader` followed by `payload`
+/// directly into caller-provided storage (e.g. a stack buffer `[u8; RELAY_HEADER_LEN + MAX_DATAGRAM_PAYLOAD]`).
+pub fn encode_udp_relay_into(
+    header: &RelayHeader,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, ProtoError> {
+    if payload.len() > MAX_DATAGRAM_PAYLOAD {
+        return Err(ProtoError::PayloadTooLarge {
+            actual: payload.len(),
+            max: MAX_DATAGRAM_PAYLOAD,
+        });
+    }
+    let total = RELAY_HEADER_LEN + payload.len();
+    if out.len() < total {
+        return Err(ProtoError::TooShort {
+            expected: total,
+            actual: out.len(),
+        });
+    }
+    out[..RELAY_HEADER_LEN].copy_from_slice(&header.encode());
+    out[RELAY_HEADER_LEN..total].copy_from_slice(payload);
+    Ok(total)
+}
+
 pub fn encode_udp_relay_packet(
     header: &RelayHeader,
     payload: &[u8],
@@ -123,9 +149,9 @@ pub fn encode_udp_relay_packet(
             max: MAX_DATAGRAM_PAYLOAD,
         });
     }
-    let mut out = Vec::with_capacity(RELAY_HEADER_LEN + payload.len());
-    out.extend_from_slice(&header.encode());
-    out.extend_from_slice(payload);
+    let total = RELAY_HEADER_LEN + payload.len();
+    let mut out = vec![0u8; total];
+    encode_udp_relay_into(header, payload, &mut out)?;
     Ok(out)
 }
 
@@ -141,7 +167,64 @@ pub fn decode_udp_relay_packet(buf: &[u8]) -> Result<(RelayHeader, &[u8]), Proto
     Ok((header, payload))
 }
 
-/// Write a length-prefixed frame over a TCP/TLS relay stream.
+/// Encode an observed reflexive SocketAddr as an optional payload in `RelayKind::BindAck`.
+/// Format matches `AddressProbePacket::Response` body: `[family:1][port:2][ip:4|16]`.
+pub fn encode_observed_addr(addr: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(19);
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            out.push(4);
+            out.extend_from_slice(&addr.port().to_be_bytes());
+            out.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out.push(6);
+            out.extend_from_slice(&addr.port().to_be_bytes());
+            out.extend_from_slice(&v6.octets());
+        }
+    }
+    out
+}
+
+/// Decode an optional observed reflexive SocketAddr carried inside `RelayKind::BindAck`.
+/// Returns `None` for legacy empty BindAck payloads or malformed bytes.
+pub fn decode_observed_addr(buf: &[u8]) -> Option<SocketAddr> {
+    if buf.len() < 3 {
+        return None;
+    }
+    let port = u16::from_be_bytes([buf[1], buf[2]]);
+    match buf[0] {
+        4 if buf.len() >= 7 => {
+            let ip = IpAddr::V4(Ipv4Addr::new(buf[3], buf[4], buf[5], buf[6]));
+            Some(SocketAddr::new(ip, port))
+        }
+        6 if buf.len() >= 19 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[3..19]);
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
+        }
+        _ => None,
+    }
+}
+
+/// Append a single length-prefixed TCP/TLS relay frame into a coalescing batch buffer
+/// so multiple queued frames can be flushed inside a single TLS 1.3 record.
+#[inline]
+pub fn append_tcp_relay_frame(buf: &mut Vec<u8>, frame: &[u8]) -> Result<(), ProtoError> {
+    if frame.len() > MAX_TCP_RELAY_FRAME {
+        return Err(ProtoError::PayloadTooLarge {
+            actual: frame.len(),
+            max: MAX_TCP_RELAY_FRAME,
+        });
+    }
+    let len = frame.len() as u32;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(frame);
+    Ok(())
+}
+
+/// Write a length-prefixed frame over a TCP/TLS relay stream in a single contiguous write
+/// (avoiding split 4B + payload TLS 1.3 records and double AEAD overhead).
 pub async fn write_tcp_relay_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &[u8],
@@ -153,8 +236,18 @@ pub async fn write_tcp_relay_frame<W: AsyncWrite + Unpin>(
         });
     }
     let len = frame.len() as u32;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(frame).await?;
+    let total = 4 + frame.len();
+    if frame.len() <= 2048 {
+        let mut stack = [0u8; 4 + 2048];
+        stack[..4].copy_from_slice(&len.to_be_bytes());
+        stack[4..total].copy_from_slice(frame);
+        writer.write_all(&stack[..total]).await?;
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(frame);
+        writer.write_all(&buf).await?;
+    }
     writer.flush().await?;
     Ok(())
 }

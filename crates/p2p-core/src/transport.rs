@@ -1,9 +1,12 @@
-use socket2::{Domain, Protocol, Socket, Type};
+use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::future::Future;
-use std::io;
-use std::net::SocketAddr;
+use std::io::{self, IoSliceMut};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
+use tokio::io::{Interest, ReadBuf};
 use tokio::net::UdpSocket;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -12,8 +15,59 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// (Windows defaults to only 64 KiB, which overflows on a single large video frame).
 const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 
+/// Compact socket buffer size (32 KiB) for short-lived Birthday Paradox ephemeral punch sockets
+/// so spawning 256 temporary sockets consumes minimal kernel memory until one wins promotion.
+const EPHEMERAL_UDP_BUF_BYTES: usize = 32 * 1024;
+
+/// On Windows, disable `SIO_UDP_CONNRESET` on unconnected UDP sockets so ICMP Port Unreachable
+/// replies during NAT hole-punching / port-prediction bursts never poison `recv_from` / `send_to`
+/// with spurious `WSAECONNRESET (10054)` errors.
+#[cfg(windows)]
+fn disable_udp_connreset(sock: &Socket) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+            lp_completion_routine: *const c_void,
+        ) -> i32;
+    }
+
+    let mut enable: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            sock.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&mut enable as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_udp_connreset(_sock: &Socket) {}
+
 /// Abstraction over a UDP datagram socket so production uses real OS UDP sockets
-/// while automated tests can inject stateful NAT / firewall / packet-loss routers.
+/// (with zero-allocation `poll_recv_direct`, GSO/GRO via `quinn::udp::UdpSocketState`,
+/// and real kernel write backpressure) while automated tests can inject stateful NAT /
+/// firewall / packet-loss routers.
 pub trait UdpTransport: Send + Sync + 'static {
     fn local_addr(&self) -> io::Result<SocketAddr>;
 
@@ -27,16 +81,89 @@ pub trait UdpTransport: Send + Sync + 'static {
     fn try_send_to(&self, _buf: &[u8], _target: SocketAddr) -> Option<io::Result<usize>> {
         None
     }
+
+    /// Optional zero-allocation synchronous non-blocking recv fast path.
+    fn try_recv_from(&self, _buf: &mut [u8]) -> Option<io::Result<(usize, SocketAddr)>> {
+        None
+    }
+
+    /// Optional zero-allocation polled recv_from (no `BoxFuture` heap allocation).
+    fn poll_recv_from(
+        &self,
+        _cx: &mut Context<'_>,
+        _buf: &mut [u8],
+    ) -> Option<Poll<io::Result<(usize, SocketAddr)>>> {
+        None
+    }
+
+    /// Returns `true` if this transport supports zero-copy batched `poll_recv_direct` and
+    /// `try_send_transmit` (production OS sockets). When `true`, `MuxSocket` bypasses
+    /// background recv/send pump tasks and polls the OS socket directly inside `AsyncUdpSocket`.
+    fn supports_direct_poll(&self) -> bool {
+        false
+    }
+
+    /// Zero-copy batched/GRO receive directly into Quinn's `bufs` and `meta`.
+    /// Only called when `supports_direct_poll()` returns `true`.
+    fn poll_recv_direct(
+        &self,
+        _cx: &mut Context<'_>,
+        _bufs: &mut [IoSliceMut<'_>],
+        _meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    /// Zero-copy GSO-capable non-blocking send via `quinn::udp::UdpSocketState`.
+    /// Propagates genuine `io::ErrorKind::WouldBlock` for real Quinn pacing/backpressure.
+    fn try_send_transmit(&self, _transmit: &Transmit<'_>) -> Option<io::Result<()>> {
+        None
+    }
+
+    /// Polls kernel socket writability after `try_send_transmit` / `try_send_to` returned `WouldBlock`.
+    fn poll_send_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    /// Maximum GSO transmit segments supported by the underlying socket.
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    /// Maximum GRO receive segments supported by the underlying socket.
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+
+    /// Whether IP fragmentation may occur on outgoing datagrams.
+    fn may_fragment(&self) -> bool {
+        false
+    }
+
+    /// Spawns a fresh ephemeral IPv4 UDP socket behind the same NAT/firewall context
+    /// (used by Birthday Paradox multi-socket NAT hole punching on Symmetric-Random NATs).
+    fn spawn_ephemeral(&self) -> BoxFuture<'_, io::Result<Option<Arc<dyn UdpTransport>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Upgrades socket buffer sizes after an ephemeral punch socket wins promotion to active QUIC.
+    fn promote_buffers(&self) {}
 }
 
-/// Production UDP transport backed by a real `tokio::net::UdpSocket` with enlarged kernel buffers.
+/// Production UDP transport backed by a real `tokio::net::UdpSocket` + `quinn::udp::UdpSocketState`
+/// with enlarged 4 MiB kernel buffers, UDP GSO/GRO offload, and real kernel write backpressure.
 pub struct RealUdpTransport {
     socket: UdpSocket,
+    udp_state: UdpSocketState,
     local: SocketAddr,
 }
 
 impl RealUdpTransport {
     pub async fn bind(addr: SocketAddr) -> io::Result<Arc<Self>> {
+        Self::bind_with_buf_size(addr, UDP_SOCKET_BUF_BYTES).await
+    }
+
+    pub async fn bind_with_buf_size(addr: SocketAddr, buf_bytes: usize) -> io::Result<Arc<Self>> {
         let domain = match addr {
             SocketAddr::V4(_) => Domain::IPV4,
             SocketAddr::V6(_) => Domain::IPV6,
@@ -45,21 +172,32 @@ impl RealUdpTransport {
         if addr.is_ipv6() {
             let _ = sock.set_only_v6(true);
         }
+        disable_udp_connreset(&sock);
         // Best-effort enlarge kernel send/recv buffers (capped by OS sysctl limits on Linux/macOS).
-        let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
-        let _ = sock.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+        let _ = sock.set_recv_buffer_size(buf_bytes);
+        let _ = sock.set_send_buffer_size(buf_bytes);
         sock.set_nonblocking(true)?;
         sock.bind(&addr.into())?;
 
         let std_sock: std::net::UdpSocket = sock.into();
+        let udp_state = UdpSocketState::new((&std_sock).into())?;
         let socket = UdpSocket::from_std(std_sock)?;
         let local = socket.local_addr()?;
-        Ok(Arc::new(Self { socket, local }))
+        Ok(Arc::new(Self {
+            socket,
+            udp_state,
+            local,
+        }))
     }
 
     pub fn from_socket(socket: UdpSocket) -> io::Result<Arc<Self>> {
+        let udp_state = UdpSocketState::new((&socket).into())?;
         let local = socket.local_addr()?;
-        Ok(Arc::new(Self { socket, local }))
+        Ok(Arc::new(Self {
+            socket,
+            udp_state,
+            local,
+        }))
     }
 }
 
@@ -78,5 +216,91 @@ impl UdpTransport for RealUdpTransport {
 
     fn try_send_to(&self, buf: &[u8], target: SocketAddr) -> Option<io::Result<usize>> {
         Some(self.socket.try_send_to(buf, target))
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> Option<io::Result<(usize, SocketAddr)>> {
+        Some(self.socket.try_recv_from(buf))
+    }
+
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Option<Poll<io::Result<(usize, SocketAddr)>>> {
+        let mut read_buf = ReadBuf::new(buf);
+        match self.socket.poll_recv_from(cx, &mut read_buf) {
+            Poll::Ready(Ok(addr)) => Some(Poll::Ready(Ok((read_buf.filled().len(), addr)))),
+            Poll::Ready(Err(e)) => Some(Poll::Ready(Err(e))),
+            Poll::Pending => Some(Poll::Pending),
+        }
+    }
+
+    fn supports_direct_poll(&self) -> bool {
+        true
+    }
+
+    fn poll_recv_direct(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            ready!(self.socket.poll_recv_ready(cx))?;
+            match self.socket.try_io(Interest::READABLE, || {
+                self.udp_state.recv((&self.socket).into(), bufs, meta)
+            }) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn try_send_transmit(&self, transmit: &Transmit<'_>) -> Option<io::Result<()>> {
+        Some(self.socket.try_io(Interest::WRITABLE, || {
+            self.udp_state.send((&self.socket).into(), transmit)
+        }))
+    }
+
+    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.socket.poll_send_ready(cx)
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.udp_state.max_gso_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.udp_state.gro_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.udp_state.may_fragment()
+    }
+
+    fn spawn_ephemeral(&self) -> BoxFuture<'_, io::Result<Option<Arc<dyn UdpTransport>>>> {
+        Box::pin(async move {
+            if !self.local.is_ipv4() {
+                return Ok(None);
+            }
+            let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            let sock = Self::bind_with_buf_size(bind_addr, EPHEMERAL_UDP_BUF_BYTES).await?;
+            Ok(Some(sock as Arc<dyn UdpTransport>))
+        })
+    }
+
+    fn promote_buffers(&self) {
+        let sock_ref = SockRef::from(&self.socket);
+        let _ = sock_ref.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+        let _ = sock_ref.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
     }
 }

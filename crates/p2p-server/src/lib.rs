@@ -158,6 +158,10 @@ pub async fn start_server(cfg: ServerConfig) -> Result<P2pServerHandle> {
     let relay_tcp_listener = TcpListener::bind(cfg.relay_tcp_bind).await?;
     let relay_tcp_addr = relay_tcp_listener.local_addr()?;
 
+    let advertised_probe_v4 = SocketAddr::new(
+        cfg.public_ip.unwrap_or_else(|| resolve_advertise_ip(probe_addr.ip())),
+        probe_addr.port(),
+    );
     let advertised_udp = SocketAddr::new(
         cfg.public_ip.unwrap_or_else(|| resolve_advertise_ip(relay_udp_addr.ip())),
         relay_udp_addr.port(),
@@ -166,6 +170,13 @@ pub async fn start_server(cfg: ServerConfig) -> Result<P2pServerHandle> {
         cfg.public_ip.unwrap_or_else(|| resolve_advertise_ip(relay_tcp_addr.ip())),
         relay_tcp_addr.port(),
     );
+    let mut advertised_probe_v4_addrs = vec![advertised_probe_v4];
+    if advertised_udp != advertised_probe_v4 {
+        advertised_probe_v4_addrs.push(advertised_udp);
+    }
+    let advertised_probe_v6_addrs: Vec<SocketAddr> = probe_v6_addr
+        .map(|a| vec![SocketAddr::new(resolve_advertise_ip(a.ip()), a.port())])
+        .unwrap_or_default();
 
     let stats = Arc::new(ServerStats::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -209,6 +220,8 @@ pub async fn start_server(cfg: ServerConfig) -> Result<P2pServerHandle> {
         relay_token_ttl_secs: cfg.relay_token_ttl_secs,
         advertised_udp: Some(advertised_udp),
         advertised_tcp: Some(advertised_tcp),
+        advertised_probe_v4_addrs,
+        advertised_probe_v6_addrs,
         tls_cert_fp,
         punch_start_delay_ms: cfg.punch_start_delay_ms,
     };

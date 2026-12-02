@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
@@ -18,6 +19,8 @@ pub struct SignalingContext {
     pub relay_token_ttl_secs: u64,
     pub advertised_udp: Option<SocketAddr>,
     pub advertised_tcp: Option<SocketAddr>,
+    pub advertised_probe_v4_addrs: Vec<SocketAddr>,
+    pub advertised_probe_v6_addrs: Vec<SocketAddr>,
     pub tls_cert_fp: CertFingerprint,
     pub punch_start_delay_ms: u32,
 }
@@ -25,6 +28,7 @@ pub struct SignalingContext {
 struct OnlinePeer {
     cert_fp: CertFingerprint,
     tx: mpsc::Sender<SignalMessage>,
+    rtt_ms: Option<u32>,
 }
 
 struct PendingSession {
@@ -112,6 +116,7 @@ async fn handle_signal_conn(
     });
 
     let mut registered_peer_id: Option<String> = None;
+    let mut registered_sent_at: Option<Instant> = None;
 
     while let Ok(msg) = read_signal_msg(&mut reader).await {
         match msg {
@@ -121,23 +126,37 @@ async fn handle_signal_conn(
                     OnlinePeer {
                         cert_fp,
                         tx: out_tx.clone(),
+                        rtt_ms: None,
                     },
                 );
                 registered_peer_id = Some(peer_id.clone());
+                registered_sent_at = Some(Instant::now());
                 info!(%peer_id, %observed_ip, "peer registered");
                 let _ = out_tx
                     .send(SignalMessage::Registered {
                         peer_id,
                         observed_ip,
+                        probe_v4_addrs: ctx.advertised_probe_v4_addrs.clone(),
+                        probe_v6_addrs: ctx.advertised_probe_v6_addrs.clone(),
                     })
                     .await;
             }
             SignalMessage::Heartbeat => {
+                // The client sends an immediate Heartbeat right after Registered so we learn its
+                // exact signaling RTT with zero extra latency during ConnectRequest.
+                if let (Some(sent_at), Some(ref pid)) = (registered_sent_at.take(), &registered_peer_id) {
+                    let measured_rtt = sent_at.elapsed().as_millis().min(2000) as u32;
+                    if let Some(peer) = state.write().peers.get_mut(pid) {
+                        peer.rtt_ms = Some(measured_rtt);
+                    }
+                    debug!(peer_id = %pid, rtt_ms = measured_rtt, "measured signaling RTT");
+                }
                 let _ = out_tx.send(SignalMessage::HeartbeatAck).await;
             }
             SignalMessage::ConnectRequest {
                 target_peer_id,
                 candidates,
+                nat_hint,
             } => {
                 let Some(ref from_peer_id) = registered_peer_id else {
                     let _ = out_tx
@@ -151,12 +170,15 @@ async fn handle_signal_conn(
 
                 let lookup = {
                     let guard = state.read();
-                    let from_fp = guard.peers.get(from_peer_id).map(|p| p.cert_fp);
-                    let target = guard.peers.get(&target_peer_id).map(|p| p.tx.clone());
-                    (from_fp, target)
+                    let from_info = guard.peers.get(from_peer_id).map(|p| (p.cert_fp, p.rtt_ms));
+                    let target_info = guard
+                        .peers
+                        .get(&target_peer_id)
+                        .map(|p| (p.tx.clone(), p.rtt_ms));
+                    (from_info, target_info)
                 };
 
-                let (Some(from_cert_fp), Some(target_tx)) = lookup else {
+                let (Some((from_cert_fp, init_rtt)), Some((target_tx, resp_rtt))) = lookup else {
                     let _ = out_tx
                         .send(SignalMessage::Error {
                             code: "peer_offline".into(),
@@ -164,6 +186,14 @@ async fn handle_signal_conn(
                         })
                         .await;
                     continue;
+                };
+
+                // Compensate Responder (the earlier starter) by half of the combined signaling RTT
+                // so Initiator (starting at 0ms on SessionReady) and Responder fire simultaneously.
+                let responder_punch_delay_ms = match (init_rtt, resp_rtt) {
+                    (Some(a), Some(b)) => ((a + b) / 2).min(400),
+                    (Some(r), None) | (None, Some(r)) => r.min(400),
+                    (None, None) => ctx.punch_start_delay_ms,
                 };
 
                 let session_id = SessionId::random();
@@ -190,12 +220,15 @@ async fn handle_signal_conn(
                         session_key_hex: session_key.to_hex(),
                         peer_candidates: candidates,
                         relay_grant: responder_grant,
+                        peer_nat_hint: nat_hint,
+                        responder_punch_delay_ms,
                     })
                     .await;
             }
             SignalMessage::SessionAccept {
                 session_id,
                 candidates,
+                nat_hint,
             } => {
                 let Some(ref my_id) = registered_peer_id else {
                     continue;
@@ -235,7 +268,9 @@ async fn handle_signal_conn(
                             session_key_hex: pending.session_key.to_hex(),
                             peer_candidates: candidates,
                             relay_grant: init_grant,
-                            punch_start_delay_ms: ctx.punch_start_delay_ms,
+                            // Initiator is the later peer: start immediately (0ms) so it aligns with Responder!
+                            punch_start_delay_ms: 0,
+                            peer_nat_hint: nat_hint,
                         },
                     )
                 };
@@ -261,6 +296,7 @@ async fn handle_signal_conn(
             SignalMessage::CandidateTrickle {
                 session_id,
                 candidate,
+                nat_hint,
             } => {
                 let Some(ref my_id) = registered_peer_id else {
                     continue;
@@ -277,6 +313,34 @@ async fn handle_signal_conn(
                         .send(SignalMessage::CandidateTrickle {
                             session_id,
                             candidate,
+                            nat_hint,
+                        })
+                        .await;
+                }
+            }
+            SignalMessage::PunchSync {
+                session_id,
+                round,
+                mode,
+                ..
+            } => {
+                let Some(ref my_id) = registered_peer_id else {
+                    continue;
+                };
+                let peer_tx = {
+                    let guard = state.read();
+                    guard.active_sessions.get(&session_id).and_then(|(a, b)| {
+                        let target = if a == my_id { b } else { a };
+                        guard.peers.get(target).map(|p| p.tx.clone())
+                    })
+                };
+                if let Some(tx) = peer_tx {
+                    let _ = tx
+                        .send(SignalMessage::PunchSync {
+                            session_id,
+                            round,
+                            mode,
+                            delay_ms: 0,
                         })
                         .await;
                 }

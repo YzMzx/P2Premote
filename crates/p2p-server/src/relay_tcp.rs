@@ -1,8 +1,10 @@
 use crate::ServerStats;
 use p2p_proto::crypto::{unix_timestamp_secs, verify_relay_auth_tag, SessionId};
 use p2p_proto::relay::{
-    read_tcp_relay_frame, write_tcp_relay_frame, RelayHeader, RelayKind, RelayRole,
+    append_tcp_relay_frame, read_tcp_relay_frame, write_tcp_relay_frame, RelayHeader, RelayKind,
+    RelayRole,
 };
+use tokio::io::AsyncWriteExt;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -96,8 +98,23 @@ async fn handle_tcp_relay_conn(
     table.write().insert(my_key, tx);
 
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if write_tcp_relay_frame(&mut writer, &frame).await.is_err() {
+        // Coalesce queued frames up to one full TLS 1.3 record (~16 KiB) per write + flush.
+        const MAX_TLS_BATCH_BYTES: usize = 16 * 1024;
+        let mut batch = Vec::with_capacity(MAX_TLS_BATCH_BYTES);
+        while let Some(first) = rx.recv().await {
+            batch.clear();
+            if append_tcp_relay_frame(&mut batch, &first).is_err() {
+                continue;
+            }
+            while batch.len() < MAX_TLS_BATCH_BYTES {
+                match rx.try_recv() {
+                    Ok(next) => {
+                        let _ = append_tcp_relay_frame(&mut batch, &next);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if writer.write_all(&batch).await.is_err() || writer.flush().await.is_err() {
                 break;
             }
         }

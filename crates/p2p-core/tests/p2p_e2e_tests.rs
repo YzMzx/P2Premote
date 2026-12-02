@@ -607,8 +607,798 @@ async fn test_p3_predictive_multiport_punch_through_sequential_symmetric_nat() {
 
     assert!(
         wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
-        "expected predictive multi-port P3 NAT punch through sequential symmetric NAT, got {:?}",
+        "expected predictive multi-port P3 NAT punch on Initiator, got {:?}",
         sess_a.all_paths()
     );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
+        "expected predictive multi-port P3 NAT punch on Responder, got {:?}",
+        sess_b.all_paths()
+    );
     verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-predictive-punch").await;
+}
+
+/// P3: Address-Restricted Cone <-> Symmetric (Random ports) punches through immediately via
+/// peer-reflexive discovery + ICE Triggered Check so BOTH sides upgrade to P3.
+#[tokio::test]
+async fn test_p3_address_restricted_cone_to_symmetric_random() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::AddressRestrictedCone,
+        fake_lan_addr(71, 56001),
+        server_addrs.clone(),
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::Symmetric,
+        fake_lan_addr(72, 56002),
+        server_addrs,
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("arc-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("arc-sym-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("arc-sym-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(3)).await,
+        "expected P3 on AddressRestrictedCone peer, got {:?}",
+        sess_a.all_paths()
+    );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(3)).await,
+        "expected P3 on Symmetric peer, got {:?}",
+        sess_b.all_paths()
+    );
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-arc-sym").await;
+}
+
+/// P3 Cross-Slope Punch: SymmetricSequential(stride=1) <-> SymmetricSequential(stride=1)
+/// WITH asymmetric background CGNAT port drift (+7 on A, +12 on B, odd combined parity!).
+/// Slope +1 (Initiator ascending) vs Slope -1 (Responder descending) + Pass 2 parity flip
+/// guarantees collision where legacy ±16 alternating spray had 0% probability.
+#[tokio::test]
+async fn test_p3_sym_seq_to_sym_seq_cross_slope_with_cgnat_drift() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let ctrl_a = new_fault_controls();
+    ctrl_a.sym_initial_drift_steps.store(7, Ordering::Relaxed);
+    let ctrl_b = new_fault_controls();
+    ctrl_b.sym_initial_drift_steps.store(12, Ordering::Relaxed);
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::SymmetricSequential { stride: 1 },
+        fake_lan_addr(81, 57001),
+        server_addrs.clone(),
+        ctrl_a,
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::SymmetricSequential { stride: 1 },
+        fake_lan_addr(82, 57002),
+        server_addrs,
+        ctrl_b,
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("symseq1-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("symseq1-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("symseq1-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
+        "expected P3 cross-slope punch on Initiator (SymSeq+drift), got {:?}",
+        sess_a.all_paths()
+    );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
+        "expected P3 cross-slope punch on Responder (SymSeq+drift), got {:?}",
+        sess_b.all_paths()
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = srv.stats.snapshot();
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-symseq-cross-drift").await;
+    let after = srv.stats.snapshot();
+    let relay_delta = after.udp_relay_bytes_forwarded - before.udp_relay_bytes_forwarded;
+    assert!(
+        relay_delta < 2048,
+        "traffic should bypass UDP relay after SymSeq<->SymSeq cross-slope P3 punch, got {relay_delta} relayed bytes"
+    );
+}
+
+/// P3 Cross-Slope Punch: SymmetricSequential(stride=2) <-> SymmetricSequential(stride=2)
+/// with background drift (+3 and +5 stride steps).
+#[tokio::test]
+async fn test_p3_sym_seq_stride2_to_sym_seq_stride2() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let ctrl_a = new_fault_controls();
+    ctrl_a.sym_initial_drift_steps.store(3, Ordering::Relaxed);
+    let ctrl_b = new_fault_controls();
+    ctrl_b.sym_initial_drift_steps.store(5, Ordering::Relaxed);
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::SymmetricSequential { stride: 2 },
+        fake_lan_addr(83, 57003),
+        server_addrs.clone(),
+        ctrl_a,
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::SymmetricSequential { stride: 2 },
+        fake_lan_addr(84, 57004),
+        server_addrs,
+        ctrl_b,
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("symseq2-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("symseq2-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("symseq2-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
+        "expected P3 cross-slope punch (stride=2) on Initiator, got {:?}",
+        sess_a.all_paths()
+    );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
+        "expected P3 cross-slope punch (stride=2) on Responder, got {:?}",
+        sess_b.all_paths()
+    );
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-symseq2-cross").await;
+}
+
+/// P3 Birthday Paradox Multi-Socket Punch: PortRestrictedCone <-> Symmetric (random ports).
+/// Coordinates 256 ephemeral sockets on the Symmetric side + 384..512 random probes on the Cone side,
+/// promotes the winning ephemeral socket inside MuxSocket, and hot-upgrades P4 -> P3 on BOTH sides!
+#[tokio::test]
+async fn test_p3_birthday_paradox_cone_to_symmetric_random() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(91, 58001),
+        server_addrs.clone(),
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::Symmetric,
+        fake_lan_addr(92, 58002),
+        server_addrs,
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("bday-cone-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("bday-sym-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("bday-sym-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(6)).await,
+        "expected Birthday Paradox P3 punch on Cone peer, got {:?}",
+        sess_a.all_paths()
+    );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(6)).await,
+        "expected Birthday Paradox P3 punch on Symmetric peer, got {:?}",
+        sess_b.all_paths()
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let before = srv.stats.snapshot();
+    let accept_task = async {
+        let (mut s, mut r) = sess_b.accept_bi().await.unwrap();
+        let data = r.read_to_end(128 * 1024).await.unwrap();
+        assert_eq!(data.len(), 64 * 1024);
+        s.write_all(b"BDAY-ACK-64K").await.unwrap();
+        s.finish().unwrap();
+    };
+    let send_task = async {
+        let (mut s, mut r) = sess_a.open_bi().await.unwrap();
+        let big = vec![0xCDu8; 64 * 1024];
+        s.write_all(&big).await.unwrap();
+        s.finish().unwrap();
+        let ack = r.read_to_end(1024).await.unwrap();
+        assert_eq!(ack, b"BDAY-ACK-64K");
+    };
+    tokio::join!(accept_task, send_task);
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-birthday-paradox").await;
+    let after = srv.stats.snapshot();
+
+    let relay_delta = after.udp_relay_bytes_forwarded - before.udp_relay_bytes_forwarded;
+    assert!(
+        relay_delta < 2048,
+        "64 KiB traffic after Birthday Paradox P3 upgrade should bypass relay, got {relay_delta} bytes"
+    );
+}
+
+/// P3 over high-latency (120ms RTT) + 5% loss WAN between two Port-Restricted Cone NATs.
+#[tokio::test]
+async fn test_p3_high_latency_lossy_wan_synchronized_punch() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let ctrl_a = new_fault_controls();
+    ctrl_a.direct_delay_ms.store(60, Ordering::Relaxed);
+    ctrl_a.direct_loss_pct.store(5, Ordering::Relaxed);
+    let ctrl_b = new_fault_controls();
+    ctrl_b.direct_delay_ms.store(60, Ordering::Relaxed);
+    ctrl_b.direct_loss_pct.store(5, Ordering::Relaxed);
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(93, 58003),
+        server_addrs.clone(),
+        ctrl_a,
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(94, 58004),
+        server_addrs,
+        ctrl_b,
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("wan-cone-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("wan-cone-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("wan-cone-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(5)).await,
+        "expected P3 over 120ms lossy WAN on Initiator, got {:?}",
+        sess_a.all_paths()
+    );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(5)).await,
+        "expected P3 over 120ms lossy WAN on Responder, got {:?}",
+        sess_b.all_paths()
+    );
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-wan-lossy").await;
+}
+
+/// P3 Recovery via Relay BindAck + CandidateTrickle: even when `probe_v4_addr` is completely
+/// disabled/blocked, both peers learn their live reflexive address from P4 `RelayKind::BindAck`,
+/// trickle it via signaling, and seamlessly hot-upgrade P4 -> P3!
+#[tokio::test]
+async fn test_p3_relay_bind_ack_trickle_when_probe_disabled() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(95, 58005),
+        server_addrs.clone(),
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(96, 58006),
+        server_addrs,
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("trickle-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = None; // Probe intentionally disabled!
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("trickle-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = None; // Probe intentionally disabled!
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("trickle-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
+        "expected P4 -> P3 hot-upgrade via BindAck + CandidateTrickle on Initiator, got {:?}",
+        sess_a.all_paths()
+    );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(4)).await,
+        "expected P4 -> P3 hot-upgrade via BindAck + CandidateTrickle on Responder, got {:?}",
+        sess_b.all_paths()
+    );
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-bindack-trickle").await;
+}
+
+/// P3 Birthday Paradox (reverse role): Symmetric-Random Initiator <-> PortRestrictedCone Responder.
+/// Verifies Responder-triggered PunchSync::Birthday + Initiator ephemeral socket promotion.
+#[tokio::test]
+async fn test_p3_birthday_paradox_symmetric_initiator_to_cone_responder() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::Symmetric,
+        fake_lan_addr(97, 58007),
+        server_addrs.clone(),
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(98, 58008),
+        server_addrs,
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("bday-sym-init", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("bday-cone-resp", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("bday-cone-resp"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(6)).await,
+        "expected Birthday Paradox P3 on Symmetric Initiator, got {:?}",
+        sess_a.all_paths()
+    );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(6)).await,
+        "expected Birthday Paradox P3 on Cone Responder, got {:?}",
+        sess_b.all_paths()
+    );
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p3-birthday-reverse").await;
+}
+
+/// Verifies:
+/// 1. When P0 LAN direct succeeds immediately, delayed P5 TCP/TLS relay is NEVER opened (0 server binds).
+/// 2. Production RealUdpTransport (OS socket with UdpSocketState GSO/GRO + direct poll_recv) transfers
+///    512 KiB stream bulk data + datagrams cleanly with zero background recv pump tasks.
+#[tokio::test]
+async fn test_real_os_direct_poll_gso_throughput_and_zero_wasted_p5() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+
+    let sock_a = RealUdpTransport::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let sock_b = RealUdpTransport::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr_a = sock_a.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let mut cfg_a = NodeConfig::new("gso-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(sock_a);
+    cfg_a.extra_candidates = vec![Candidate::new(addr_a, PathPriority::LanDirect)];
+
+    let mut cfg_b = NodeConfig::new("gso-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(sock_b);
+    cfg_b.extra_candidates = vec![Candidate::new(addr_b, PathPriority::LanDirect)];
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    assert!(node_a.max_transmit_segments() >= 1);
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("gso-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::LanDirect, Duration::from_secs(2)).await,
+        "expected P0 LAN direct, got {:?}",
+        sess_a.active_path()
+    );
+
+    // Wait past default p5_launch_delay (400ms) and verify ZERO P5 TCP/TLS connections were wasted!
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let stats = srv.stats.snapshot();
+    assert_eq!(
+        stats.tcp_relay_binds, 0,
+        "delayed on-demand P5 must NOT open any TCP/TLS tunnel when P0 LAN is healthy"
+    );
+
+    // Transfer 512 KiB over real OS UDP socket (exercises GSO bursts + direct zero-copy poll_recv)
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    let expected = payload.clone();
+    let recv_task = tokio::spawn(async move {
+        let (mut send, mut recv) = sess_b.accept_bi().await.unwrap();
+        let got = recv.read_to_end(1024 * 1024).await.unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+        send.write_all(b"ok").await.unwrap();
+        send.finish().unwrap();
+        sess_b
+    });
+    let (mut send, mut recv) = sess_a.open_bi().await.unwrap();
+    send.write_all(&payload).await.unwrap();
+    send.finish().unwrap();
+    let ack = recv.read_to_end(16).await.unwrap();
+    assert_eq!(ack, b"ok");
+    let _sess_b = recv_task.await.unwrap();
+}
+
+/// Verifies Quinn perceives Direct <-> Relay transitions:
+/// - Responder's Quinn connection natively migrates to a new virtual IP (resetting BBR, RTT & PMTUD).
+/// - Initiator's migration_epoch advances (resetting PathAwareBbrController).
+/// - Both upgrade (P4 -> P3) and failover (P3 -> P4) keep the exact same QUIC connection alive!
+#[tokio::test]
+async fn test_quinn_perceives_cross_tier_migration_both_directions() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let ctrl_a = new_fault_controls();
+    ctrl_a.block_direct_peers.store(true, Ordering::Relaxed);
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(61, 56001),
+        server_addrs.clone(),
+        Arc::clone(&ctrl_a),
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(62, 56002),
+        server_addrs,
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("qmig-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.direct_grace_period = Duration::from_millis(80);
+    cfg_a.path_timeout = Duration::from_millis(800);
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("qmig-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.path_timeout = Duration::from_millis(800);
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("qmig-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(wait_for_priority(&sess_a, PathPriority::UdpRelay, Duration::from_secs(2)).await);
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "qmig-p4-initial").await;
+    let vaddr_phase1 = sess_b.remote_virtual_addr();
+    assert_eq!(sess_a.migration_epoch(), 0);
+    assert_eq!(sess_b.migration_epoch(), 0);
+
+    // Phase 2: Lift direct block -> P4 -> P3 upgrade triggers Quinn migration!
+    ctrl_a.block_direct_peers.store(false, Ordering::Relaxed);
+    assert!(wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(3)).await);
+    assert!(wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(3)).await);
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "qmig-p3-upgraded").await;
+
+    assert!(sess_a.migration_epoch() >= 1, "Initiator must bump migration_epoch on P4->P3");
+    assert!(sess_b.migration_epoch() >= 1, "Responder must bump migration_epoch on P4->P3");
+    let vaddr_phase2 = sess_b.remote_virtual_addr();
+    assert_eq!(vaddr_phase2.port(), vaddr_phase1.port());
+    assert_ne!(
+        vaddr_phase2.ip(),
+        vaddr_phase1.ip(),
+        "Quinn Server must natively migrate to a distinct virtual IP on Relay -> Direct"
+    );
+
+    // Phase 3: Block direct again -> P3 -> P4 failover triggers second Quinn migration!
+    ctrl_a.block_direct_peers.store(true, Ordering::Relaxed);
+    assert!(wait_for_priority(&sess_a, PathPriority::UdpRelay, Duration::from_secs(3)).await);
+    assert!(wait_for_priority(&sess_b, PathPriority::UdpRelay, Duration::from_secs(3)).await);
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "qmig-p4-failover").await;
+
+    assert!(sess_a.migration_epoch() >= 2, "Initiator must bump migration_epoch on P3->P4");
+    assert!(sess_b.migration_epoch() >= 2, "Responder must bump migration_epoch on P3->P4");
+    let vaddr_phase3 = sess_b.remote_virtual_addr();
+    assert_eq!(vaddr_phase3.port(), vaddr_phase1.port());
+    assert_ne!(
+        vaddr_phase3.ip(),
+        vaddr_phase2.ip(),
+        "Quinn Server must natively migrate to a fresh virtual IP on Direct -> Relay"
+    );
+}
+
+/// Verifies on-demand P5 TCP/TLS tunnel launches when UDP is blocked, upgrades live to direct
+/// once UDP is restored, and closes/reclaims the idle P5 tunnel after direct stabilizes.
+#[tokio::test]
+async fn test_p5_on_demand_launch_and_reclaim_after_direct_stabilizes() {
+    use p2p_core::path_manager::{PathRoute, PathState};
+
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let ctrl_a = new_fault_controls();
+    ctrl_a.block_all_udp.store(true, Ordering::Relaxed);
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(65, 56005),
+        server_addrs.clone(),
+        Arc::clone(&ctrl_a),
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(66, 56006),
+        server_addrs,
+        new_fault_controls(),
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("p5rec-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.p5_launch_delay = Duration::from_millis(150);
+    cfg_a.p5_reclaim_delay = Duration::from_millis(600);
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("p5rec-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.p5_launch_delay = Duration::from_millis(150);
+    cfg_b.p5_reclaim_delay = Duration::from_millis(600);
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("p5rec-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::TcpTlsRelay, Duration::from_secs(3)).await,
+        "expected delayed on-demand P5 when UDP is blocked, got {:?}",
+        sess_a.all_paths()
+    );
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "p5-before-reclaim").await;
+    assert!(srv.stats.snapshot().tcp_relay_binds >= 2);
+
+    // Restore UDP -> upgrades to P3 Direct via BindAck/trickle + direct probes, then reclaims P5!
+    ctrl_a.block_all_udp.store(false, Ordering::Relaxed);
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(5)).await,
+        "expected upgrade to P3 Direct after UDP restored, got {:?}",
+        sess_a.all_paths()
+    );
+    assert!(
+        wait_for_priority(&sess_b, PathPriority::UdpNatPunch, Duration::from_secs(5)).await,
+        "expected Responder upgrade to P3 Direct, got {:?}",
+        sess_b.all_paths()
+    );
+
+    // Wait for p5_reclaim_delay (600ms) + prober tick -> P5 path must be closed & marked Dead
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let p5_dead_a = sess_a
+            .all_paths()
+            .iter()
+            .find(|p| p.route == PathRoute::TcpTlsRelay)
+            .map(|p| p.state == PathState::Dead)
+            .unwrap_or(true);
+        let p5_dead_b = sess_b
+            .all_paths()
+            .iter()
+            .find(|p| p.route == PathRoute::TcpTlsRelay)
+            .map(|p| p.state == PathState::Dead)
+            .unwrap_or(true);
+        if p5_dead_a && p5_dead_b {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected idle P5 tunnels to be reclaimed after direct stabilized; A={:?}, B={:?}",
+            sess_a.all_paths(),
+            sess_b.all_paths()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    verify_quic_stream_and_datagram(&sess_a, &sess_b, "direct-after-p5-reclaim").await;
+}
+
+/// Real OS RealUdpTransport bulk transfer over P4 UDP Relay (no direct candidates advertised):
+/// exercises GSO segment splitting into stack-buffer P4 TX + in-place memmove P4 RX in poll_recv!
+#[tokio::test]
+async fn test_real_os_p4_udp_relay_inplace_memmove_and_stack_tx_bulk() {
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+
+    let sock_a = RealUdpTransport::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let sock_b = RealUdpTransport::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+
+    // Advertise NO direct candidates and NO probe_v4_addr -> forces P4 UDP Relay on real OS sockets!
+    let mut cfg_a = NodeConfig::new("real-p4-a", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.direct_grace_period = Duration::from_millis(50);
+    cfg_a.custom_v4_transport = Some(sock_a);
+
+    let mut cfg_b = NodeConfig::new("real-p4-b", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(sock_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("real-p4-b"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    assert!(
+        wait_for_priority(&sess_a, PathPriority::UdpRelay, Duration::from_secs(2)).await
+            || wait_for_priority(&sess_a, PathPriority::UdpNatPunch, Duration::from_secs(2)).await,
+        "expected P4 UDP Relay (or BindAck-upgraded P3), got {:?}",
+        sess_a.all_paths()
+    );
+
+    // Send 128 KiB stream payload exercising multi-segment GSO -> stack P4 encode -> in-place memmove RX
+    let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 241) as u8).collect();
+    let expected = payload.clone();
+    let recv_task = tokio::spawn(async move {
+        let (mut send, mut recv) = sess_b.accept_bi().await.unwrap();
+        let got = recv.read_to_end(256 * 1024).await.unwrap();
+        assert_eq!(got, expected);
+        send.write_all(b"p4-ok").await.unwrap();
+        send.finish().unwrap();
+        sess_b
+    });
+    let (mut send, mut recv) = sess_a.open_bi().await.unwrap();
+    send.write_all(&payload).await.unwrap();
+    send.finish().unwrap();
+    let ack = recv.read_to_end(16).await.unwrap();
+    assert_eq!(ack, b"p4-ok");
+    let _sess_b = recv_task.await.unwrap();
+    assert!(
+        srv.stats.snapshot().udp_relay_packets_forwarded > 0,
+        "expected real OS P4 UDP relay packets forwarded"
+    );
 }

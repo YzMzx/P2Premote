@@ -1,13 +1,15 @@
 use crate::candidates::{classify_reflexive_candidate, gather_local_candidates};
 use crate::mux_socket::MuxSocket;
-use crate::path_manager::{PathEvent, PathManager, PathSnapshot, RelayRuntime};
-use crate::prober::spawn_session_prober;
+use crate::path_manager::{PathAwareBbrFactory, PathEvent, PathManager, PathSnapshot, RelayRuntime};
+use crate::prober::{spawn_session_prober, spawn_symmetric_birthday_round};
 use crate::transport::{RealUdpTransport, UdpTransport};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use p2p_proto::crypto::{CertFingerprint, SessionId, SessionKey};
-use p2p_proto::priority::Candidate;
-use p2p_proto::signaling::{read_signal_msg, write_signal_msg, RelayGrant, SignalMessage};
+use p2p_proto::priority::{Candidate, NatMappingKind};
+use p2p_proto::signaling::{
+    read_signal_msg, write_signal_msg, PunchSyncMode, RelayGrant, SignalMessage,
+};
 use p2p_proto::tls::{
     build_tls13_client_config, build_tls13_server_config, PinnedClientCertVerifier,
     PinnedServerCertVerifier, SelfSignedIdentity,
@@ -20,8 +22,9 @@ use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConf
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
@@ -45,8 +48,11 @@ pub struct NodeConfig {
     pub signal_addr: SocketAddr,
     /// Optional SHA-256 fingerprint of the signaling/relay server's TLS certificate.
     pub server_cert_fp: Option<CertFingerprint>,
-    /// Server UDP address-probe endpoint (IPv4).
+    /// Server UDP address-probe endpoint (IPv4 primary).
     pub probe_v4_addr: Option<SocketAddr>,
+    /// Optional secondary IPv4 UDP probe endpoint for dual-port NAT mapping & stride detection.
+    /// When `None`, automatically derived from the server's `Registered.probe_v4_addrs` if `probe_v4_addr` is set.
+    pub probe_v4_alt_addr: Option<SocketAddr>,
     /// Server UDP address-probe endpoint (IPv6).
     pub probe_v6_addr: Option<SocketAddr>,
     pub udp_v4_bind: SocketAddr,
@@ -65,6 +71,10 @@ pub struct NodeConfig {
     pub path_timeout: Duration,
     /// Maximum time to wait for initial path + QUIC handshake.
     pub connect_timeout: Duration,
+    /// Delay before lazily establishing the P5 TCP/TLS relay tunnel when P0..P4 have not verified yet.
+    pub p5_launch_delay: Duration,
+    /// Continuous healthy direct-path duration after which an idle P5 TCP/TLS relay tunnel is reclaimed.
+    pub p5_reclaim_delay: Duration,
 }
 
 impl NodeConfig {
@@ -74,6 +84,7 @@ impl NodeConfig {
             signal_addr,
             server_cert_fp: None,
             probe_v4_addr: None,
+            probe_v4_alt_addr: None,
             probe_v6_addr: None,
             udp_v4_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             udp_v6_bind: Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)),
@@ -84,7 +95,73 @@ impl NodeConfig {
             direct_grace_period: Duration::from_millis(150),
             path_timeout: Duration::from_secs(3),
             connect_timeout: Duration::from_secs(15),
+            p5_launch_delay: Duration::from_millis(400),
+            p5_reclaim_delay: Duration::from_secs(10),
         }
+    }
+}
+
+const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedCandidates {
+    candidates: Vec<Candidate>,
+    nat_hint: NatMappingKind,
+    refreshed_at: Instant,
+}
+
+/// Background-refreshed cache of local interface + reflexive UDP candidates and NAT profile.
+/// Eliminates the 800–1500ms synchronous candidate-gathering stall on `connect()` and `IncomingSession`,
+/// while serializing refreshes so concurrent callers coalesce onto one probe without wasting NAT ports.
+struct CandidateCache {
+    cfg: NodeConfig,
+    mux: Arc<MuxSocket>,
+    probe_v4_alt: Option<SocketAddr>,
+    state: RwLock<Option<CachedCandidates>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl CandidateCache {
+    fn new(cfg: NodeConfig, mux: Arc<MuxSocket>, probe_v4_alt: Option<SocketAddr>) -> Self {
+        Self {
+            cfg,
+            mux,
+            probe_v4_alt,
+            state: RwLock::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    async fn get(&self) -> (Vec<Candidate>, NatMappingKind) {
+        if let Some(c) = self.state.read().as_ref() {
+            if c.refreshed_at.elapsed() < CANDIDATE_CACHE_TTL {
+                return (c.candidates.clone(), c.nat_hint);
+            }
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if let Some(c) = self.state.read().as_ref() {
+            if c.refreshed_at.elapsed() < CANDIDATE_CACHE_TTL {
+                return (c.candidates.clone(), c.nat_hint);
+            }
+        }
+        let (candidates, nat_hint) =
+            gather_all_candidates(&self.cfg, &self.mux, self.probe_v4_alt).await;
+        *self.state.write() = Some(CachedCandidates {
+            candidates: candidates.clone(),
+            nat_hint,
+            refreshed_at: Instant::now(),
+        });
+        (candidates, nat_hint)
+    }
+
+    async fn refresh_now(&self) {
+        let _guard = self.refresh_lock.lock().await;
+        let (candidates, nat_hint) =
+            gather_all_candidates(&self.cfg, &self.mux, self.probe_v4_alt).await;
+        *self.state.write() = Some(CachedCandidates {
+            candidates,
+            nat_hint,
+            refreshed_at: Instant::now(),
+        });
     }
 }
 
@@ -97,11 +174,14 @@ struct PendingIncoming {
 
 pub struct P2pNode {
     cfg: NodeConfig,
+    candidate_cache: Arc<CandidateCache>,
     identity: SelfSignedIdentity,
     endpoint: Endpoint,
     mux: Arc<MuxSocket>,
     path_manager: Arc<PathManager>,
     signal_tx: mpsc::Sender<SignalMessage>,
+    signal_rtt_ms: Arc<AtomicU32>,
+    session_shutdowns: Arc<RwLock<HashMap<SessionId, watch::Receiver<bool>>>>,
     pending_connect: Arc<parking_lot::Mutex<Option<oneshot::Sender<Result<SignalMessage>>>>>,
     incoming_rx: tokio::sync::Mutex<mpsc::Receiver<P2pSession>>,
     shutdown_tx: watch::Sender<bool>,
@@ -221,23 +301,110 @@ impl P2pNode {
         let reg_reply = tokio::time::timeout(sig_timeout, read_signal_msg(&mut sig_reader))
             .await
             .map_err(|_| anyhow!("waiting for Registered reply from signaling timed out"))??;
-        match reg_reply {
+        let server_probe_v4_addrs = match reg_reply {
             SignalMessage::Registered {
                 peer_id,
                 observed_ip,
+                probe_v4_addrs,
+                ..
             } => {
-                info!(%peer_id, %observed_ip, fp = %identity.fingerprint, "registered with signaling server");
+                info!(
+                    %peer_id,
+                    %observed_ip,
+                    ?probe_v4_addrs,
+                    fp = %identity.fingerprint,
+                    "registered with signaling server"
+                );
+                probe_v4_addrs
             }
             other => anyhow::bail!("unexpected register response: {other:?}"),
-        }
+        };
+
+        // Derive secondary IPv4 probe endpoint automatically when primary probe_v4_addr is configured,
+        // giving zero-config dual-port NAT mapping & stride detection via the server's relay_udp port.
+        let probe_v4_alt = cfg.probe_v4_alt_addr.or_else(|| {
+            let primary = cfg.probe_v4_addr?;
+            server_probe_v4_addrs
+                .iter()
+                .copied()
+                .map(|a| {
+                    if a.ip().is_loopback() && !primary.ip().is_loopback() {
+                        SocketAddr::new(primary.ip(), a.port())
+                    } else {
+                        a
+                    }
+                })
+                .find(|&a| a != primary && a.is_ipv4())
+        });
 
         let (signal_tx, mut signal_out_rx) = mpsc::channel::<SignalMessage>(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let signal_rtt_ms = Arc::new(AtomicU32::new(40));
+        let first_hb_sent = Arc::new(parking_lot::Mutex::new(Some(Instant::now())));
+        let session_shutdowns: Arc<RwLock<HashMap<SessionId, watch::Receiver<bool>>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let pending_connect: Arc<parking_lot::Mutex<Option<oneshot::Sender<Result<SignalMessage>>>>> =
             Arc::new(parking_lot::Mutex::new(None));
-        let pending_incoming: Arc<RwLock<HashMap<SocketAddr, PendingIncoming>>> =
+        let pending_incoming: Arc<RwLock<HashMap<u16, PendingIncoming>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let (incoming_tx, incoming_rx) = mpsc::channel::<P2pSession>(16);
+        let candidate_cache = Arc::new(CandidateCache::new(
+            cfg.clone(),
+            Arc::clone(&mux),
+            probe_v4_alt,
+        ));
+
+        // Background candidate warm-up + periodic refresh (30s) so connect() and IncomingSession
+        // get local + reflexive candidates in 0ms without blocking signaling or burning extra NAT ports.
+        {
+            let cache_bg = Arc::clone(&candidate_cache);
+            let mut shut = shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = shut.wait_for(|v| *v) => return,
+                    _ = cache_bg.refresh_now() => {}
+                }
+                let mut ticker = tokio::time::interval(CANDIDATE_CACHE_TTL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = shut.changed() => {
+                            if *shut.borrow() { break; }
+                        }
+                        _ = ticker.tick() => {
+                            cache_bg.refresh_now().await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // Send an immediate Heartbeat right after Registered so both server and client learn
+        // the exact signaling RTT with zero extra latency during ConnectRequest.
+        let _ = signal_tx.try_send(SignalMessage::Heartbeat);
+
+        // Periodic signaling keepalive (20s) so long-idle Hosts don't get silently dropped by NATs.
+        {
+            let hb_tx = signal_tx.clone();
+            let mut shut = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(20));
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = shut.changed() => {
+                            if *shut.borrow() { break; }
+                        }
+                        _ = ticker.tick() => {
+                            if hb_tx.send(SignalMessage::Heartbeat).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         // Signaling writer pump
         {
@@ -264,8 +431,12 @@ impl P2pNode {
             let cfg_clone = cfg.clone();
             let mux_clone = Arc::clone(&mux);
             let pm_clone = Arc::clone(&path_manager);
+            let cache_clone = Arc::clone(&candidate_cache);
             let allowed_fps = Arc::clone(&allowed_client_fps);
             let signal_tx_clone = signal_tx.clone();
+            let signal_rtt_clone = Arc::clone(&signal_rtt_ms);
+            let first_hb_clone = Arc::clone(&first_hb_sent);
+            let sess_shuts_clone = Arc::clone(&session_shutdowns);
             let pending_conn = Arc::clone(&pending_connect);
             let pending_inc = Arc::clone(&pending_incoming);
             let mut shut = shutdown_rx.clone();
@@ -285,6 +456,8 @@ impl P2pNode {
                                     session_key_hex,
                                     peer_candidates,
                                     relay_grant,
+                                    peer_nat_hint,
+                                    responder_punch_delay_ms,
                                 } => {
                                     let Ok(session_key) = SessionKey::from_hex(&session_key_hex) else {
                                         continue;
@@ -292,44 +465,67 @@ impl P2pNode {
                                     let Ok(relay_rt) = relay_runtime_from_grant(&relay_grant) else {
                                         continue;
                                     };
-                                    let local_cands = gather_all_candidates(&cfg_clone, &mux_clone).await;
-                                    allowed_fps.write().insert(peer_cert_fp);
+                                    // Handle IncomingSession asynchronously off the signaling reader task
+                                    // using the background-warmed CandidateCache so signaling never stalls.
+                                    let cfg_t = cfg_clone.clone();
+                                    let mux_t = Arc::clone(&mux_clone);
+                                    let pm_t = Arc::clone(&pm_clone);
+                                    let cache_t = Arc::clone(&cache_clone);
+                                    let allowed_t = Arc::clone(&allowed_fps);
+                                    let sig_tx_t = signal_tx_clone.clone();
+                                    let rtt_t = Arc::clone(&signal_rtt_clone);
+                                    let sh_t = Arc::clone(&sess_shuts_clone);
+                                    let pinc_t = Arc::clone(&pending_inc);
+                                    tokio::spawn(async move {
+                                        let (local_cands, local_nat) = cache_t.get().await;
+                                        allowed_t.write().insert(peer_cert_fp);
 
-                                    let (virtual_addr, _, _, event_tx) = pm_clone.register_session(
-                                        session_id,
-                                        session_key,
-                                        &peer_candidates,
-                                        &local_cands,
-                                        relay_rt,
-                                    );
-                                    let (p_shut_tx, p_shut_rx) = watch::channel(false);
-                                    pending_inc.write().insert(
-                                        virtual_addr,
-                                        PendingIncoming {
+                                        let reg = pm_t.register_session(
                                             session_id,
-                                            from_peer_id,
-                                            event_tx,
-                                            prober_shutdown: p_shut_tx,
-                                        },
-                                    );
+                                            session_key,
+                                            false,
+                                            local_nat,
+                                            peer_nat_hint,
+                                            &peer_candidates,
+                                            &local_cands,
+                                            relay_rt,
+                                        );
+                                        let (p_shut_tx, p_shut_rx) = watch::channel(false);
+                                        sh_t.write().insert(session_id, p_shut_rx.clone());
+                                        pinc_t.write().insert(
+                                            reg.virtual_addr.port(),
+                                            PendingIncoming {
+                                                session_id,
+                                                from_peer_id,
+                                                event_tx: reg.event_tx,
+                                                prober_shutdown: p_shut_tx,
+                                            },
+                                        );
 
-                                    // Reply SessionAccept first so Initiator starts simultaneously
-                                    let _ = signal_tx_clone
-                                        .send(SignalMessage::SessionAccept {
+                                        // Reply SessionAccept first, then delay Responder by server-computed
+                                        // half-RTT compensation so Initiator and Responder fire simultaneously!
+                                        let _ = sig_tx_t
+                                            .send(SignalMessage::SessionAccept {
+                                                session_id,
+                                                candidates: local_cands,
+                                                nat_hint: local_nat,
+                                            })
+                                            .await;
+
+                                        spawn_session_prober(
+                                            Arc::clone(&mux_t),
+                                            Arc::clone(&pm_t),
                                             session_id,
-                                            candidates: local_cands,
-                                        })
-                                        .await;
-
-                                    // Start parallel P0..P5 probing immediately!
-                                    spawn_session_prober(
-                                        Arc::clone(&mux_clone),
-                                        Arc::clone(&pm_clone),
-                                        session_id,
-                                        relay_grant.relay_tls_cert_fp.or(cfg_clone.server_cert_fp),
-                                        Duration::ZERO,
-                                        p_shut_rx,
-                                    );
+                                            relay_grant.relay_tls_cert_fp.or(cfg_t.server_cert_fp),
+                                            Duration::from_millis(responder_punch_delay_ms as u64),
+                                            cfg_t.p5_launch_delay,
+                                            cfg_t.p5_reclaim_delay,
+                                            sig_tx_t,
+                                            rtt_t.load(Ordering::Relaxed),
+                                            reg.probe_wakeup,
+                                            p_shut_rx,
+                                        );
+                                    });
                                 }
                                 SignalMessage::SessionReady { .. } | SignalMessage::Error { .. } => {
                                     if let Some(waiter) = pending_conn.lock().take() {
@@ -339,10 +535,45 @@ impl P2pNode {
                                 SignalMessage::CandidateTrickle {
                                     session_id,
                                     candidate,
+                                    nat_hint,
                                 } => {
-                                    pm_clone.add_trickle_candidate(session_id, candidate);
+                                    pm_clone.add_trickle_candidate(session_id, candidate, nat_hint);
                                 }
-                                SignalMessage::HeartbeatAck => {}
+                                SignalMessage::PunchSync {
+                                    session_id,
+                                    round,
+                                    mode,
+                                    ..
+                                } => {
+                                    match mode {
+                                        PunchSyncMode::Birthday {
+                                            cone_addr,
+                                            sym_sockets,
+                                            ..
+                                        } => {
+                                            if let Some(sess_shut) =
+                                                sess_shuts_clone.read().get(&session_id).cloned()
+                                            {
+                                                debug!(?session_id, round, %cone_addr, sym_sockets, "received Birthday PunchSync");
+                                                spawn_symmetric_birthday_round(
+                                                    Arc::clone(&mux_clone),
+                                                    Arc::clone(&pm_clone),
+                                                    session_id,
+                                                    cone_addr,
+                                                    sym_sockets,
+                                                    sess_shut,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                SignalMessage::HeartbeatAck => {
+                                    if let Some(sent_at) = first_hb_clone.lock().take() {
+                                        let rtt = sent_at.elapsed().as_millis().min(2000) as u32;
+                                        signal_rtt_clone.store(rtt, Ordering::Relaxed);
+                                        debug!(signal_rtt_ms = rtt, "measured client signaling RTT");
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -355,6 +586,8 @@ impl P2pNode {
         {
             let ep = endpoint.clone();
             let pm = Arc::clone(&path_manager);
+            let mux_acc = Arc::clone(&mux);
+            let sh_acc = Arc::clone(&session_shutdowns);
             let pending_inc = Arc::clone(&pending_incoming);
             let mut shut = shutdown_rx;
             tokio::spawn(async move {
@@ -366,21 +599,26 @@ impl P2pNode {
                         incoming = ep.accept() => {
                             let Some(incoming) = incoming else { break; };
                             let remote_vaddr = incoming.remote_address();
-                            let meta = pending_inc.write().remove(&remote_vaddr);
+                            let meta = pending_inc.write().remove(&remote_vaddr.port());
                             let Some(meta) = meta else {
                                 warn!(%remote_vaddr, "unexpected QUIC connection from unregistered virtual addr");
                                 continue;
                             };
                             let pm_c = Arc::clone(&pm);
+                            let mux_c = Arc::clone(&mux_acc);
+                            let sh_c = Arc::clone(&sh_acc);
                             let inc_tx = incoming_tx.clone();
                             tokio::spawn(async move {
                                 match incoming.await {
                                     Ok(conn) => {
+                                        pm_c.mark_quic_established(meta.session_id);
                                         let sess = P2pSession {
                                             session_id: meta.session_id,
                                             peer_id: meta.from_peer_id,
                                             connection: conn,
+                                            mux: mux_c,
                                             path_manager: pm_c,
+                                            session_shutdowns: sh_c,
                                             event_tx: meta.event_tx,
                                             prober_shutdown: meta.prober_shutdown,
                                         };
@@ -389,6 +627,8 @@ impl P2pNode {
                                     Err(err) => {
                                         warn!(session = ?meta.session_id, %err, "incoming QUIC handshake failed");
                                         let _ = meta.prober_shutdown.send(true);
+                                        sh_c.write().remove(&meta.session_id);
+                                        mux_c.detach_session_direct_transport(meta.session_id);
                                         pm_c.unregister_session(meta.session_id);
                                     }
                                 }
@@ -401,11 +641,14 @@ impl P2pNode {
 
         Ok(Self {
             cfg,
+            candidate_cache,
             identity,
             endpoint,
             mux,
             path_manager,
             signal_tx,
+            signal_rtt_ms,
+            session_shutdowns,
             pending_connect,
             incoming_rx: tokio::sync::Mutex::new(incoming_rx),
             shutdown_tx,
@@ -436,10 +679,16 @@ impl P2pNode {
             .ok_or_else(|| anyhow!("P2pNode incoming session channel closed"))
     }
 
+    /// Maximum UDP GSO transmit segments exposed by this node's underlying `MuxSocket`.
+    pub fn max_transmit_segments(&self) -> usize {
+        use quinn::AsyncUdpSocket;
+        self.mux.max_transmit_segments()
+    }
+
     /// Connects to `target_peer_id` using parallel P0..P5 multi-path probing + QUIC TLS 1.3 (Initiator role).
     pub async fn connect(&self, target_peer_id: &str) -> Result<P2pSession> {
-        let local_cands = gather_all_candidates(&self.cfg, &self.mux).await;
-        debug!(peer = %self.cfg.peer_id, count = local_cands.len(), cands = ?local_cands, "gathered candidates");
+        let (local_cands, local_nat) = self.candidate_cache.get().await;
+        debug!(peer = %self.cfg.peer_id, ?local_nat, count = local_cands.len(), cands = ?local_cands, "gathered candidates");
 
         let (tx, rx) = oneshot::channel();
         *self.pending_connect.lock() = Some(tx);
@@ -448,6 +697,7 @@ impl P2pNode {
             .send(SignalMessage::ConnectRequest {
                 target_peer_id: target_peer_id.to_string(),
                 candidates: local_cands.clone(),
+                nat_hint: local_nat,
             })
             .await
             .map_err(|_| anyhow!("signaling channel closed"))?;
@@ -465,6 +715,7 @@ impl P2pNode {
             peer_candidates,
             relay_grant,
             punch_start_delay_ms,
+            peer_nat_hint,
         ) = match ready_msg {
             SignalMessage::SessionReady {
                 session_id,
@@ -474,6 +725,7 @@ impl P2pNode {
                 peer_candidates,
                 relay_grant,
                 punch_start_delay_ms,
+                peer_nat_hint,
             } => (
                 session_id,
                 peer_id,
@@ -482,6 +734,7 @@ impl P2pNode {
                 peer_candidates,
                 relay_grant,
                 punch_start_delay_ms,
+                peer_nat_hint,
             ),
             SignalMessage::Error { code, message } => {
                 anyhow::bail!("signaling error ({code}): {message}");
@@ -492,23 +745,36 @@ impl P2pNode {
         let session_key = SessionKey::from_hex(&session_key_hex)?;
         let relay_rt = relay_runtime_from_grant(&relay_grant)?;
 
-        let (virtual_addr, ready_notify, direct_ready_notify, event_tx) = self
-            .path_manager
-            .register_session(
-                session_id,
-                session_key,
-                &peer_candidates,
-                &local_cands,
-                relay_rt,
-            );
+        let reg = self.path_manager.register_session(
+            session_id,
+            session_key,
+            true,
+            local_nat,
+            peer_nat_hint,
+            &peer_candidates,
+            &local_cands,
+            relay_rt,
+        );
+        let virtual_addr = reg.virtual_addr;
+        let ready_notify = reg.ready_notify;
+        let direct_ready_notify = reg.direct_ready_notify;
+        let event_tx = reg.event_tx;
 
         let (prober_shutdown, prober_shut_rx) = watch::channel(false);
+        self.session_shutdowns
+            .write()
+            .insert(session_id, prober_shut_rx.clone());
         spawn_session_prober(
             Arc::clone(&self.mux),
             Arc::clone(&self.path_manager),
             session_id,
             relay_grant.relay_tls_cert_fp.or(self.cfg.server_cert_fp),
             Duration::from_millis(punch_start_delay_ms as u64),
+            self.cfg.p5_launch_delay,
+            self.cfg.p5_reclaim_delay,
+            self.signal_tx.clone(),
+            self.signal_rtt_ms.load(Ordering::Relaxed),
+            reg.probe_wakeup,
             prober_shut_rx,
         );
 
@@ -518,24 +784,30 @@ impl P2pNode {
         //   for a direct path to finish before initiating QUIC over relay (and upgrading live later).
         let wait_deadline = tokio::time::Instant::now() + self.cfg.connect_timeout;
         loop {
+            // Register notified futures BEFORE checking state to eliminate lost-wakeup races.
+            let direct_fut = direct_ready_notify.notified();
+            let any_fut = ready_notify.notified();
+            tokio::pin!(direct_fut);
+            tokio::pin!(any_fut);
+            direct_fut.as_mut().enable();
+            any_fut.as_mut().enable();
+
             if self.path_manager.has_verified_direct(session_id) {
                 break;
             }
             if self.path_manager.has_any_verified(session_id) {
-                let _ = tokio::time::timeout(
-                    self.cfg.direct_grace_period,
-                    direct_ready_notify.notified(),
-                )
-                .await;
+                let _ = tokio::time::timeout(self.cfg.direct_grace_period, direct_fut).await;
                 break;
             }
             let remaining = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 let _ = prober_shutdown.send(true);
+                self.session_shutdowns.write().remove(&session_id);
+                self.mux.detach_session_direct_transport(session_id);
                 self.path_manager.unregister_session(session_id);
                 anyhow::bail!("no reachable P0..P5 path verified within connect_timeout");
             }
-            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(100)), ready_notify.notified()).await;
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(100)), any_fut).await;
         }
 
         // Build per-peer QUIC ClientConfig with strict TLS 1.3 + mTLS certificate fingerprint pinning!
@@ -549,9 +821,10 @@ impl P2pNode {
         // 1350 + 48B RelayHeader = 1398 <= MAX_DATAGRAM_PAYLOAD (1400), safe across all P0..P5 tiers.
         mtu_disc.upper_bound(1350);
 
+        let bbr_factory = Arc::new(PathAwareBbrFactory::new(Arc::clone(&reg.migration_epoch)));
         let mut transport_cfg = TransportConfig::default();
         transport_cfg
-            .congestion_controller_factory(Arc::new(BbrConfig::default()))
+            .congestion_controller_factory(bbr_factory)
             .initial_mtu(SAFE_QUIC_MTU)
             .min_mtu(SAFE_QUIC_MTU)
             .mtu_discovery_config(Some(mtu_disc))
@@ -573,14 +846,21 @@ impl P2pNode {
             .connect_with(client_config, virtual_addr, "p2p-peer")?;
 
         let connection = match tokio::time::timeout(self.cfg.connect_timeout, connecting).await {
-            Ok(Ok(conn)) => conn,
+            Ok(Ok(conn)) => {
+                self.path_manager.mark_quic_established(session_id);
+                conn
+            }
             Ok(Err(err)) => {
                 let _ = prober_shutdown.send(true);
+                self.session_shutdowns.write().remove(&session_id);
+                self.mux.detach_session_direct_transport(session_id);
                 self.path_manager.unregister_session(session_id);
                 return Err(err.into());
             }
             Err(_) => {
                 let _ = prober_shutdown.send(true);
+                self.session_shutdowns.write().remove(&session_id);
+                self.mux.detach_session_direct_transport(session_id);
                 self.path_manager.unregister_session(session_id);
                 anyhow::bail!("QUIC handshake timed out");
             }
@@ -590,7 +870,9 @@ impl P2pNode {
             session_id,
             peer_id,
             connection,
+            mux: Arc::clone(&self.mux),
             path_manager: Arc::clone(&self.path_manager),
+            session_shutdowns: Arc::clone(&self.session_shutdowns),
             event_tx,
             prober_shutdown,
         })
@@ -614,7 +896,9 @@ pub struct P2pSession {
     session_id: SessionId,
     peer_id: String,
     connection: Connection,
+    mux: Arc<MuxSocket>,
     path_manager: Arc<PathManager>,
+    session_shutdowns: Arc<RwLock<HashMap<SessionId, watch::Receiver<bool>>>>,
     event_tx: broadcast::Sender<PathEvent>,
     prober_shutdown: watch::Sender<bool>,
 }
@@ -671,6 +955,16 @@ impl P2pSession {
         self.event_tx.subscribe()
     }
 
+    /// Number of cross-tier / RTT-jump migrations signaled to Quinn for this session.
+    pub fn migration_epoch(&self) -> u64 {
+        self.path_manager.migration_epoch(self.session_id)
+    }
+
+    /// Current remote virtual SocketAddr observed by Quinn (changes IP on Responder migrations).
+    pub fn remote_virtual_addr(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
     /// Returns verified TLS 1.3 handshake details (protocol version, ALPN, peer Ed25519 cert fingerprint).
     pub fn tls_info(&self) -> TlsSessionInfo {
         let (alpn, server_name) = self
@@ -707,6 +1001,8 @@ impl P2pSession {
     pub fn close(&self) {
         let _ = self.prober_shutdown.send(true);
         self.connection.close(0u32.into(), b"session closed");
+        self.session_shutdowns.write().remove(&self.session_id);
+        self.mux.detach_session_direct_transport(self.session_id);
         self.path_manager.unregister_session(self.session_id);
     }
 }
@@ -714,6 +1010,8 @@ impl P2pSession {
 impl Drop for P2pSession {
     fn drop(&mut self) {
         let _ = self.prober_shutdown.send(true);
+        self.session_shutdowns.write().remove(&self.session_id);
+        self.mux.detach_session_direct_transport(self.session_id);
         self.path_manager.unregister_session(self.session_id);
     }
 }
@@ -731,7 +1029,11 @@ fn relay_runtime_from_grant(grant: &RelayGrant) -> Result<RelayRuntime> {
     })
 }
 
-async fn gather_all_candidates(cfg: &NodeConfig, mux: &MuxSocket) -> Vec<Candidate> {
+async fn gather_all_candidates(
+    cfg: &NodeConfig,
+    mux: &MuxSocket,
+    probe_v4_alt: Option<SocketAddr>,
+) -> (Vec<Candidate>, NatMappingKind) {
     let mut cands = Vec::new();
     if cfg.gather_system_interfaces {
         cands.extend(gather_local_candidates(
@@ -741,26 +1043,25 @@ async fn gather_all_candidates(cfg: &NodeConfig, mux: &MuxSocket) -> Vec<Candida
     }
     cands.extend(cfg.extra_candidates.iter().cloned());
 
-    // Probe IPv4 and IPv6 public reflexive addresses in parallel!
+    // Probe IPv4 (dual-port for NAT mapping/stride classification) and IPv6 in parallel!
     let v4_fut = async {
         if let Some(probe_v4) = cfg.probe_v4_addr {
-            mux.probe_public_address(probe_v4, Duration::from_millis(800))
+            mux.probe_dual_port_v4(probe_v4, probe_v4_alt, Duration::from_millis(900))
                 .await
-                .ok()
         } else {
-            None
+            (None, NatMappingKind::Unknown)
         }
     };
     let v6_fut = async {
         if let Some(probe_v6) = cfg.probe_v6_addr {
-            mux.probe_public_address(probe_v6, Duration::from_millis(800))
+            mux.probe_public_address(probe_v6, Duration::from_millis(900))
                 .await
                 .ok()
         } else {
             None
         }
     };
-    let (obs_v4, obs_v6) = tokio::join!(v4_fut, v6_fut);
+    let ((obs_v4, nat_hint), obs_v6) = tokio::join!(v4_fut, v6_fut);
 
     if let Some(addr) = obs_v4 {
         let cand = classify_reflexive_candidate(addr, &cands);
@@ -776,5 +1077,5 @@ async fn gather_all_candidates(cfg: &NodeConfig, mux: &MuxSocket) -> Vec<Candida
     }
 
     cands.sort_by_key(|c| c.priority);
-    cands
+    (cands, nat_hint)
 }

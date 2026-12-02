@@ -7,6 +7,7 @@ edition.workspace = true
 p2p-proto = { path = "../p2p-proto" }
 tokio.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 bytes.workspace = true
@@ -19,6 +20,8 @@ hex.workspace = true
 sha2.workspace = true
 if-addrs.workspace = true
 socket2 = "0.6"
+arc-swap.workspace = true
+rustc-hash.workspace = true
 
 [dev-dependencies]
 p2p-server = { path = "../p2p-server" }

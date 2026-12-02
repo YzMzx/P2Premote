@@ -1,5 +1,5 @@
 use crate::crypto::{CertFingerprint, SessionId};
-use crate::priority::Candidate;
+use crate::priority::{Candidate, NatMappingKind};
 use crate::relay::RelayRole;
 use crate::{ProtoError, MAX_SIGNAL_FRAME};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,23 @@ impl RelayGrant {
     }
 }
 
+/// Coordinated advanced P3 hole-punch round mode carried by `SignalMessage::PunchSync`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PunchSyncMode {
+    /// Birthday Paradox multi-socket NAT punch (Cone <-> Symmetric-Random):
+    /// the Symmetric side opens `sym_sockets` ephemeral UDP sockets sending to `cone_addr`,
+    /// while the Cone side sprays `cone_probes` unique random ports on `sym_ip`.
+    Birthday {
+        cone_addr: SocketAddr,
+        sym_ip: IpAddr,
+        port_min: u16,
+        port_max: u16,
+        sym_sockets: u16,
+        cone_probes: u16,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignalMessage {
@@ -35,12 +52,20 @@ pub enum SignalMessage {
     Registered {
         peer_id: String,
         observed_ip: IpAddr,
+        /// Server-advertised IPv4 UDP address-probe endpoints (primary + secondary for dual-port NAT profiling).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        probe_v4_addrs: Vec<SocketAddr>,
+        /// Server-advertised IPv6 UDP address-probe endpoints.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        probe_v6_addrs: Vec<SocketAddr>,
     },
     Heartbeat,
     HeartbeatAck,
     ConnectRequest {
         target_peer_id: String,
         candidates: Vec<Candidate>,
+        #[serde(default)]
+        nat_hint: NatMappingKind,
     },
     IncomingSession {
         session_id: SessionId,
@@ -49,10 +74,17 @@ pub enum SignalMessage {
         session_key_hex: String,
         peer_candidates: Vec<Candidate>,
         relay_grant: RelayGrant,
+        #[serde(default)]
+        peer_nat_hint: NatMappingKind,
+        /// Delay (ms) the Responder waits after sending SessionAccept so both peers start punching simultaneously.
+        #[serde(default)]
+        responder_punch_delay_ms: u32,
     },
     SessionAccept {
         session_id: SessionId,
         candidates: Vec<Candidate>,
+        #[serde(default)]
+        nat_hint: NatMappingKind,
     },
     SessionReject {
         session_id: SessionId,
@@ -66,10 +98,23 @@ pub enum SignalMessage {
         peer_candidates: Vec<Candidate>,
         relay_grant: RelayGrant,
         punch_start_delay_ms: u32,
+        #[serde(default)]
+        peer_nat_hint: NatMappingKind,
     },
     CandidateTrickle {
         session_id: SessionId,
         candidate: Candidate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_hint: Option<NatMappingKind>,
+    },
+    /// Synchronized advanced punch trigger (e.g. Birthday Paradox multi-socket round),
+    /// relayed by the signaling server to the active session peer.
+    PunchSync {
+        session_id: SessionId,
+        round: u32,
+        mode: PunchSyncMode,
+        #[serde(default)]
+        delay_ms: u32,
     },
     Error {
         code: String,
