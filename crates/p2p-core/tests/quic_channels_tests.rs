@@ -2,8 +2,11 @@ use bytes::Bytes;
 use p2p_core::sim::{fake_lan_addr, new_fault_controls, NatProfile, SimNatTransport};
 use p2p_core::{NodeConfig, P2pNode, RemoteSession, VideoFrameAssembler};
 use p2p_proto::app::{
-    AudioCodec, AuthControlMsg, ClipboardMime, ClipboardSyncMsg, MouseButton, MouseMoveMode,
-    PermissionBits, ReliableInputEvent, VideoCodec, VIDEO_FLAG_KEYFRAME,
+    encode_video_stream_frame_header, encode_video_stream_header, write_stream_kind, AudioCodec,
+    AuthControlMsg, ClipboardMime, ClipboardSyncMsg, MouseButton, MouseMoveMode, PermissionBits,
+    ReliableInputEvent, StreamKind, VideoCodec, STREAM_PRIORITY_AUTH_CONTROL,
+    STREAM_PRIORITY_CLIPBOARD, STREAM_PRIORITY_INPUT_RELIABLE, STREAM_PRIORITY_VIDEO_ACTIVE,
+    VIDEO_FLAG_KEYFRAME, VIDEO_STREAM_ERR_SUPERSEDED,
 };
 use p2p_server::{start_server, ServerConfig};
 use std::sync::Arc;
@@ -126,7 +129,7 @@ async fn test_tls13_mtls_and_all_8_quic_channels_end_to_end() {
 
     // 2a. Screen Video over reliable per-GOP QUIC Stream (Host -> Client): 180 KiB IDR + P-frame
     let big_idr: Vec<u8> = (0..180 * 1024).map(|i| ((i * 13) % 251) as u8).collect();
-    host.send_video_frame_stream(1, 16_666, VideoCodec::H264, true, &big_idr)
+    host.send_video_frame_stream(1, 16_666, VideoCodec::H264, true, big_idr.clone())
         .await
         .unwrap();
     let rx_idr = tokio::time::timeout(Duration::from_secs(3), client_ch.video_rx.recv())
@@ -424,4 +427,185 @@ async fn test_auth_control_rejects_wrong_secret_and_enforces_permissions() {
             "unexpected error: {err}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_video_uni_stream_gop_epoch_fence_stops_stale_gop_and_prevents_interleaving() {
+    let (_srv, _na, _nb, raw_a, raw_b) = setup_connected_pair().await;
+    let (client_res, host_res) = tokio::join!(
+        RemoteSession::connect_client(raw_a, "gop-viewer", "gop-secret", PermissionBits::ALL),
+        RemoteSession::accept_host(raw_b, "gop-secret", PermissionBits::ALL),
+    );
+    let (client, mut client_ch) = client_res.unwrap();
+    let (host, _host_ch) = host_res.unwrap();
+
+    // Helper to write one VideoStream frame over a raw QUIC uni-stream.
+    async fn write_raw_frame(
+        send: &mut quinn::SendStream,
+        frame_id: u32,
+        is_keyframe: bool,
+        payload: Bytes,
+    ) -> Result<(), quinn::WriteError> {
+        let hdr = encode_video_stream_frame_header(
+            frame_id,
+            frame_id as u64 * 16_666,
+            VideoCodec::H264,
+            is_keyframe,
+            payload.len(),
+        )
+        .unwrap();
+        let mut chunks = [Bytes::copy_from_slice(&hdr), payload];
+        send.write_all_chunks(&mut chunks).await
+    }
+
+    // 1. Open GOP 1 uni-stream and deliver IDR (frame 1), keeping the stream open like a stalled old GOP.
+    let mut gop1_send = host.session().open_uni().await.unwrap();
+    gop1_send
+        .write_all(&encode_video_stream_header(1))
+        .await
+        .unwrap();
+    write_raw_frame(&mut gop1_send, 1, true, Bytes::from_static(b"gop1-idr"))
+        .await
+        .unwrap();
+    let rx1 = tokio::time::timeout(Duration::from_secs(2), client_ch.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx1.frame_id, 1);
+    assert!(rx1.is_keyframe);
+    assert_eq!(client.active_rx_gop_id(), 1);
+
+    // 2. Open GOP 2 uni-stream and deliver new IDR (frame 2) BEFORE GOP 1 finishes.
+    let mut gop2_send = host.session().open_uni().await.unwrap();
+    gop2_send
+        .write_all(&encode_video_stream_header(2))
+        .await
+        .unwrap();
+    write_raw_frame(&mut gop2_send, 2, true, Bytes::from_static(b"gop2-idr"))
+        .await
+        .unwrap();
+    let rx2 = tokio::time::timeout(Duration::from_secs(2), client_ch.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx2.frame_id, 2);
+    assert!(rx2.is_keyframe);
+    assert_eq!(client.active_rx_gop_id(), 2);
+
+    // 3. Receiver MUST immediately send STOP_SENDING(VIDEO_STREAM_ERR_SUPERSEDED) on GOP 1 stream!
+    let stop_code = tokio::time::timeout(Duration::from_secs(2), gop1_send.stopped())
+        .await
+        .expect("receiver must actively stop superseded GOP 1 stream")
+        .unwrap();
+    assert_eq!(stop_code, Some(VIDEO_STREAM_ERR_SUPERSEDED.into()));
+
+    // 4. Even if a late-arriving stale GOP 1 uni-stream arrives AFTER GOP 2 IDR, it must be stopped & dropped.
+    let mut late_gop1 = host.session().open_uni().await.unwrap();
+    late_gop1
+        .write_all(&encode_video_stream_header(1))
+        .await
+        .unwrap();
+    let _ = write_raw_frame(&mut late_gop1, 999, false, Bytes::from_static(b"stale-p")).await;
+    let late_stop = tokio::time::timeout(Duration::from_secs(2), late_gop1.stopped())
+        .await
+        .expect("late stale GOP stream must be stopped immediately")
+        .unwrap();
+    assert_eq!(late_stop, Some(VIDEO_STREAM_ERR_SUPERSEDED.into()));
+
+    // 5. GOP 2 P-frame (frame 3) arrives cleanly with ZERO stale GOP 1 frames interleaved.
+    write_raw_frame(&mut gop2_send, 3, false, Bytes::from_static(b"gop2-p1"))
+        .await
+        .unwrap();
+    let rx3 = tokio::time::timeout(Duration::from_secs(2), client_ch.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx3.frame_id, 3);
+    assert!(!rx3.is_keyframe);
+    assert_eq!(rx3.payload.as_ref(), b"gop2-p1");
+    assert!(client.video_rx_stats().stale_gop_streams_stopped >= 2);
+
+    // 6. Legacy bidirectional VideoStream must be rejected with reset/stop.
+    let (mut bad_bi_send, _bad_bi_recv) = host.session().open_bi().await.unwrap();
+    write_stream_kind(&mut bad_bi_send, StreamKind::VideoStream)
+        .await
+        .unwrap();
+    let bi_stop = tokio::time::timeout(Duration::from_secs(2), bad_bi_send.stopped())
+        .await
+        .expect("bidirectional VideoStream must be rejected")
+        .unwrap();
+    assert!(bi_stop.is_some());
+
+    client.close();
+    host.close();
+}
+
+#[tokio::test]
+async fn test_quic_stream_priorities_and_gop_rotation() {
+    let (_srv, _na, _nb, raw_a, raw_b) = setup_connected_pair().await;
+    let (client_res, host_res) = tokio::join!(
+        RemoteSession::connect_client(raw_a, "prio-viewer", "prio-secret", PermissionBits::ALL),
+        RemoteSession::accept_host(raw_b, "prio-secret", PermissionBits::ALL),
+    );
+    let (client, mut client_ch) = client_res.unwrap();
+    let (host, _host_ch) = host_res.unwrap();
+
+    // AuthControl streams on both sides must be +100.
+    assert_eq!(client.control_stream_priority().await, Some(STREAM_PRIORITY_AUTH_CONTROL));
+    assert_eq!(host.control_stream_priority().await, Some(STREAM_PRIORITY_AUTH_CONTROL));
+
+    // InputReliable (+100) and ClipboardSync (0).
+    client
+        .send_input(ReliableInputEvent::Key {
+            seq: 1,
+            keycode: 65,
+            scancode: 0x1E,
+            pressed: true,
+            modifiers: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(client.input_stream_priority().await, Some(STREAM_PRIORITY_INPUT_RELIABLE));
+
+    client
+        .send_clipboard(&ClipboardSyncMsg::new(1, ClipboardMime::TextUtf8, "hi"))
+        .await
+        .unwrap();
+    assert_eq!(client.clipboard_stream_priority().await, Some(STREAM_PRIORITY_CLIPBOARD));
+
+    // VideoStream: active priority +50, same GOP for P-frame, monotonic GOP rotation on H.264 IDR.
+    host.send_video_frame_stream(1, 1000, VideoCodec::H264, true, Bytes::from_static(b"idr-1"))
+        .await
+        .unwrap();
+    assert_eq!(host.active_video_stream_info().await, Some((1, STREAM_PRIORITY_VIDEO_ACTIVE)));
+
+    host.send_video_frame_stream(2, 2000, VideoCodec::H264, false, Bytes::from_static(b"p-1"))
+        .await
+        .unwrap();
+    assert_eq!(host.active_video_stream_info().await, Some((1, STREAM_PRIORITY_VIDEO_ACTIVE)));
+
+    host.send_video_frame_stream(3, 3000, VideoCodec::H264, true, Bytes::from_static(b"idr-2"))
+        .await
+        .unwrap();
+    assert_eq!(host.active_video_stream_info().await, Some((2, STREAM_PRIORITY_VIDEO_ACTIVE)));
+
+    // Client must receive at least the latest GOP 2 IDR cleanly and advance active_rx_gop_id to 2.
+    let mut saw_idr2 = false;
+    for _ in 0..3 {
+        let f = tokio::time::timeout(Duration::from_secs(2), client_ch.video_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if f.frame_id == 3 {
+            assert!(f.is_keyframe);
+            assert_eq!(f.payload.as_ref(), b"idr-2");
+            saw_idr2 = true;
+            break;
+        }
+    }
+    assert!(saw_idr2, "must receive GOP 2 IDR frame");
+    assert_eq!(client.active_rx_gop_id(), 2);
+
+    client.close();
+    host.close();
 }

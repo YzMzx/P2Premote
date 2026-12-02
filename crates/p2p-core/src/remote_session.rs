@@ -1,15 +1,20 @@
 use crate::node::{P2pSession, TlsSessionInfo};
 use crate::path_manager::{PathEvent, PathSnapshot};
 use anyhow::{anyhow, bail, Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use p2p_proto::app::{
-    compute_auth_response_hmac, fragment_video_frame, read_auth_control_msg, read_clipboard_msg,
-    read_file_frame, read_reliable_input, read_stream_kind, read_video_stream_frame,
-    verify_auth_response_hmac, write_auth_control_msg, write_clipboard_msg, write_file_frame,
-    write_reliable_input, write_stream_kind, write_video_stream_frame, AppDatagram, AudioCodec,
-    AuthControlMsg, ClipboardSyncMsg, FileTransferFrame, MouseMoveMode, PermissionBits,
-    ReliableInputEvent, StreamKind, VideoCodec, DEFAULT_VIDEO_CHUNK_PAYLOAD, MAX_FILE_CHUNK_BYTES,
-    VIDEO_FLAG_KEYFRAME,
+    compute_auth_response_hmac, encode_video_frame_datagrams, encode_video_stream_frame_header,
+    encode_video_stream_header, read_auth_control_msg, read_clipboard_msg, read_file_frame,
+    read_reliable_input, read_stream_kind, read_video_stream_frame_pooled,
+    read_video_stream_gop_id, verify_auth_response_hmac, write_auth_control_msg,
+    write_clipboard_msg, write_file_frame, write_reliable_input, write_stream_kind, AppDatagram,
+    AudioCodec, AuthControlMsg, ClipboardSyncMsg, FileTransferFrame, MouseMoveMode,
+    PermissionBits, ReliableInputEvent, StreamKind, VideoCodec, VideoFrameBufPool,
+    DEFAULT_VIDEO_CHUNK_PAYLOAD, MAX_FILE_CHUNK_BYTES, STREAM_PRIORITY_AUTH_CONTROL,
+    STREAM_PRIORITY_CLIPBOARD, STREAM_PRIORITY_FILE_TRANSFER, STREAM_PRIORITY_INPUT_RELIABLE,
+    STREAM_PRIORITY_VIDEO_ACTIVE, STREAM_PRIORITY_VIDEO_STALE, VIDEO_CHUNK_HEADER_LEN,
+    VIDEO_FLAG_KEYFRAME, VIDEO_STREAM_ERR_SUPERSEDED, VIDEO_STREAM_ERR_UNAUTHORIZED,
+    VIDEO_STREAM_FRAME_HEADER_LEN, VIDEO_STREAM_HEADER_LEN,
 };
 use p2p_proto::crypto::SessionId;
 use parking_lot::Mutex;
@@ -36,13 +41,18 @@ pub struct ReassembledVideoFrame {
     pub chunk_count: u16,
 }
 
-/// Live video receive counters for diagnostics (distinguishes stream vs datagram delivery & incomplete drops).
+/// Threshold above which a superseded old-GOP video stream is actively reset instead of finished.
+const OLD_GOP_STALL_THRESHOLD: Duration = Duration::from_millis(150);
+
+/// Live video receive counters for diagnostics (distinguishes stream vs datagram delivery, incomplete drops & stale GOP stops).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VideoRxStatsSnapshot {
     pub frames_completed: u64,
     pub frames_dropped_incomplete: u64,
     pub stream_frames_received: u64,
     pub datagram_frames_received: u64,
+    pub stale_gop_streams_stopped: u64,
+    pub stale_gop_frames_dropped: u64,
 }
 
 #[derive(Default)]
@@ -51,6 +61,8 @@ struct VideoRxCounters {
     frames_dropped_incomplete: AtomicU64,
     stream_frames_received: AtomicU64,
     datagram_frames_received: AtomicU64,
+    stale_gop_streams_stopped: AtomicU64,
+    stale_gop_frames_dropped: AtomicU64,
 }
 
 impl VideoRxCounters {
@@ -60,8 +72,19 @@ impl VideoRxCounters {
             frames_dropped_incomplete: self.frames_dropped_incomplete.load(Ordering::Relaxed),
             stream_frames_received: self.stream_frames_received.load(Ordering::Relaxed),
             datagram_frames_received: self.datagram_frames_received.load(Ordering::Relaxed),
+            stale_gop_streams_stopped: self.stale_gop_streams_stopped.load(Ordering::Relaxed),
+            stale_gop_frames_dropped: self.stale_gop_frames_dropped.load(Ordering::Relaxed),
         }
     }
+}
+
+struct ActiveVideoStream {
+    stream: SendStream,
+    gop_id: u64,
+    codec: VideoCodec,
+    header_written: bool,
+    last_write_duration: Duration,
+    hdr_slab: BytesMut,
 }
 
 /// Real-time audio packet received over QUIC Datagram.
@@ -537,11 +560,13 @@ pub struct RemoteSession {
     granted_permissions: PermissionBits,
     remote_client_name: Option<String>,
     control_tx: Arc<AsyncMutex<SendStream>>,
-    video_stream_tx: Arc<AsyncMutex<Option<SendStream>>>,
+    video_stream_tx: Arc<AsyncMutex<Option<ActiveVideoStream>>>,
     input_tx: Arc<AsyncMutex<Option<SendStream>>>,
     clipboard_tx: Arc<AsyncMutex<Option<SendStream>>>,
     pending_net_probes: Arc<Mutex<HashMap<u32, oneshot::Sender<(Instant, u64)>>>>,
     video_rx_counters: Arc<VideoRxCounters>,
+    active_rx_gop_id: Arc<AtomicU64>,
+    next_video_gop_id: AtomicU64,
     next_probe_id: AtomicU32,
     next_transfer_id: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
@@ -558,6 +583,7 @@ impl RemoteSession {
     ) -> Result<(Self, RemoteChannels)> {
         let client_name = client_name.into();
         let (mut ctrl_send, mut ctrl_recv) = session.open_bi().await?;
+        let _ = ctrl_send.set_priority(STREAM_PRIORITY_AUTH_CONTROL);
         write_stream_kind(&mut ctrl_send, StreamKind::AuthControl).await?;
 
         let challenge = read_auth_control_msg(&mut ctrl_recv)
@@ -626,6 +652,7 @@ impl RemoteSession {
         allowed_permissions: PermissionBits,
     ) -> Result<(Self, RemoteChannels)> {
         let (mut ctrl_send, mut ctrl_recv) = session.accept_bi().await?;
+        let _ = ctrl_send.set_priority(STREAM_PRIORITY_AUTH_CONTROL);
         let kind = read_stream_kind(&mut ctrl_recv).await?;
         if kind != StreamKind::AuthControl {
             bail!("first stream from client must be AuthControl, got {kind:?}");
@@ -931,12 +958,15 @@ impl RemoteSession {
             });
         }
 
-        // 3. QUIC Stream acceptor (InputReliable / ClipboardSync / FileTransfer / VideoStream)
+        let active_rx_gop_id = Arc::new(AtomicU64::new(0));
+        let gop_gate = Arc::new(Mutex::new(0u64));
+        let (gop_watch_tx, gop_watch_rx) = watch::channel(0u64);
+        let video_buf_pool = VideoFrameBufPool::default();
+
+        // 3a. QUIC Bidirectional Stream acceptor (InputReliable / ClipboardSync / FileTransfer)
         {
             let sess = Arc::clone(&inner);
-            let video_tx_stream = video_tx;
-            let vid_counters_stream = Arc::clone(&video_rx_counters);
-            let mut shut = shutdown_rx;
+            let mut shut = shutdown_rx.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -948,8 +978,6 @@ impl RemoteSession {
                             let input_ch = input_tx_ch.clone();
                             let clip_ch = clipboard_tx_ch.clone();
                             let file_ch = file_tx_ch.clone();
-                            let vid_ch = video_tx_stream.clone();
-                            let vid_cnt = Arc::clone(&vid_counters_stream);
                             let perms = granted_permissions;
 
                             tokio::spawn(async move {
@@ -990,6 +1018,7 @@ impl RemoteSession {
                                         }
                                     }
                                     StreamKind::FileTransfer => {
+                                        let _ = send.set_priority(STREAM_PRIORITY_FILE_TRANSFER);
                                         if !perms.contains(PermissionBits::FILE_TRANSFER) {
                                             let mut s = send;
                                             let _ = write_file_frame(
@@ -1029,33 +1058,158 @@ impl RemoteSession {
                                         }
                                     }
                                     StreamKind::VideoStream => {
-                                        if !perms.contains(PermissionBits::VIEW_SCREEN) {
-                                            warn!("rejected VideoStream: missing VIEW_SCREEN permission");
-                                            let mut s = send;
-                                            let _ = s.reset(0x02u32.into());
-                                            let _ = recv.stop(0x02u32.into());
-                                            return;
+                                        warn!("rejected unexpected bidirectional VideoStream (expected uni-stream)");
+                                        let mut s = send;
+                                        let _ = s.reset(VIDEO_STREAM_ERR_UNAUTHORIZED.into());
+                                        let _ = recv.stop(VIDEO_STREAM_ERR_UNAUTHORIZED.into());
+                                    }
+                                    StreamKind::AuthControl => {
+                                        debug!("ignoring duplicate AuthControl stream");
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        // 3b. QUIC Unidirectional Stream acceptor (per-GOP VideoStream with epoch fence + pooled BytesMut)
+        {
+            let sess = Arc::clone(&inner);
+            let video_tx_stream = video_tx;
+            let vid_counters_stream = Arc::clone(&video_rx_counters);
+            let active_gop_shared = Arc::clone(&active_rx_gop_id);
+            let gop_gate_shared = Arc::clone(&gop_gate);
+            let gop_watch_tx_shared = gop_watch_tx;
+            let gop_watch_rx_shared = gop_watch_rx;
+            let buf_pool = video_buf_pool;
+            let mut shut = shutdown_rx;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = shut.changed() => {
+                            if *shut.borrow() { break; }
+                        }
+                        res = sess.accept_uni() => {
+                            let Ok(mut recv) = res else { break; };
+                            let vid_ch = video_tx_stream.clone();
+                            let vid_cnt = Arc::clone(&vid_counters_stream);
+                            let active_gop = Arc::clone(&active_gop_shared);
+                            let gop_gate = Arc::clone(&gop_gate_shared);
+                            let gop_tx = gop_watch_tx_shared.clone();
+                            let mut gop_watch = gop_watch_rx_shared.clone();
+                            let mut shut_stream = shut.clone();
+                            let pool = buf_pool.clone();
+                            let perms = granted_permissions;
+
+                            tokio::spawn(async move {
+                                let Ok(kind) = read_stream_kind(&mut recv).await else {
+                                    return;
+                                };
+                                if kind != StreamKind::VideoStream {
+                                    debug!(?kind, "ignoring unsupported uni-stream kind");
+                                    let _ = recv.stop(VIDEO_STREAM_ERR_UNAUTHORIZED.into());
+                                    return;
+                                }
+                                if !perms.contains(PermissionBits::VIEW_SCREEN) {
+                                    warn!("rejected VideoStream uni-stream: missing VIEW_SCREEN permission");
+                                    let _ = recv.stop(VIDEO_STREAM_ERR_UNAUTHORIZED.into());
+                                    return;
+                                }
+                                let Ok(my_gop_id) = read_video_stream_gop_id(&mut recv).await else {
+                                    return;
+                                };
+
+                                // Fast epoch check before checking out a buffer or reading any frame.
+                                let cur_active = active_gop.load(Ordering::Acquire).max(*gop_watch.borrow_and_update());
+                                if my_gop_id < cur_active {
+                                    let _ = recv.stop(VIDEO_STREAM_ERR_SUPERSEDED.into());
+                                    vid_cnt.stale_gop_streams_stopped.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+
+                                let mut slab = pool.checkout();
+                                loop {
+                                    let vf = tokio::select! {
+                                        biased;
+                                        _ = wait_for_shutdown(&mut shut_stream) => {
+                                            break;
                                         }
-                                        while let Ok(vf) = read_video_stream_frame(&mut recv).await {
+                                        superseded = wait_for_newer_gop(&mut gop_watch, my_gop_id) => {
+                                            if superseded {
+                                                let _ = recv.stop(VIDEO_STREAM_ERR_SUPERSEDED.into());
+                                                vid_cnt.stale_gop_streams_stopped.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            break;
+                                        }
+                                        res = read_video_stream_frame_pooled(&mut recv, &mut slab) => {
+                                            match res {
+                                                Ok(vf) => vf,
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    };
+
+                                    if my_gop_id < active_gop.load(Ordering::Acquire) {
+                                        let _ = recv.stop(VIDEO_STREAM_ERR_SUPERSEDED.into());
+                                        vid_cnt.stale_gop_streams_stopped.fetch_add(1, Ordering::Relaxed);
+                                        vid_cnt.stale_gop_frames_dropped.fetch_add(1, Ordering::Relaxed);
+                                        break;
+                                    }
+
+                                    let permit = tokio::select! {
+                                        biased;
+                                        _ = wait_for_shutdown(&mut shut_stream) => {
+                                            break;
+                                        }
+                                        superseded = wait_for_newer_gop(&mut gop_watch, my_gop_id) => {
+                                            if superseded {
+                                                let _ = recv.stop(VIDEO_STREAM_ERR_SUPERSEDED.into());
+                                                vid_cnt.stale_gop_streams_stopped.fetch_add(1, Ordering::Relaxed);
+                                                vid_cnt.stale_gop_frames_dropped.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            break;
+                                        }
+                                        res = vid_ch.reserve() => {
+                                            match res {
+                                                Ok(p) => p,
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    };
+
+                                    // Atomic epoch fence + FIFO commit: strictly forbids any stale-GOP
+                                    // frame from entering video_rx after a newer GOP's IDR.
+                                    let superseded = {
+                                        let mut gate = gop_gate.lock();
+                                        if my_gop_id < *gate {
+                                            true
+                                        } else {
+                                            if (vf.is_keyframe || vf.codec != VideoCodec::H264) && my_gop_id > *gate {
+                                                *gate = my_gop_id;
+                                                active_gop.store(my_gop_id, Ordering::Release);
+                                                let _ = gop_tx.send(my_gop_id);
+                                            }
                                             vid_cnt.frames_completed.fetch_add(1, Ordering::Relaxed);
-                                            vid_cnt
-                                                .stream_frames_received
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            let assembled = ReassembledVideoFrame {
+                                            vid_cnt.stream_frames_received.fetch_add(1, Ordering::Relaxed);
+                                            permit.send(ReassembledVideoFrame {
                                                 frame_id: vf.frame_id,
                                                 pts_us: vf.pts_us,
                                                 codec: vf.codec,
                                                 is_keyframe: vf.is_keyframe,
                                                 payload: vf.payload,
                                                 chunk_count: 1,
-                                            };
-                                            if vid_ch.send(assembled).await.is_err() {
-                                                break;
-                                            }
+                                            });
+                                            false
                                         }
-                                    }
-                                    StreamKind::AuthControl => {
-                                        debug!("ignoring duplicate AuthControl stream");
+                                    };
+
+                                    if superseded {
+                                        let _ = recv.stop(VIDEO_STREAM_ERR_SUPERSEDED.into());
+                                        vid_cnt.stale_gop_streams_stopped.fetch_add(1, Ordering::Relaxed);
+                                        vid_cnt.stale_gop_frames_dropped.fetch_add(1, Ordering::Relaxed);
+                                        break;
                                     }
                                 }
                             });
@@ -1075,6 +1229,8 @@ impl RemoteSession {
             clipboard_tx: Arc::new(AsyncMutex::new(None)),
             pending_net_probes,
             video_rx_counters,
+            active_rx_gop_id,
+            next_video_gop_id: AtomicU64::new(1),
             next_probe_id: AtomicU32::new(1),
             next_transfer_id: AtomicU64::new(1),
             shutdown_tx,
@@ -1138,11 +1294,47 @@ impl RemoteSession {
         self.video_rx_counters.snapshot()
     }
 
+    /// Latest H.264 GOP epoch admitted by the receiver fence.
+    pub fn active_rx_gop_id(&self) -> u64 {
+        self.active_rx_gop_id.load(Ordering::Acquire)
+    }
+
+    /// Current active outbound video uni-stream `(gop_id, quinn_priority)` if opened.
+    pub async fn active_video_stream_info(&self) -> Option<(u64, i32)> {
+        let guard = self.video_stream_tx.lock().await;
+        guard
+            .as_ref()
+            .and_then(|a| a.stream.priority().ok().map(|p| (a.gop_id, p)))
+    }
+
+    /// Current Quinn stream priority of the `AuthControl` send stream.
+    pub async fn control_stream_priority(&self) -> Option<i32> {
+        self.control_tx.lock().await.priority().ok()
+    }
+
+    /// Current Quinn stream priority of the `InputReliable` send stream if opened.
+    pub async fn input_stream_priority(&self) -> Option<i32> {
+        self.input_tx
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.priority().ok())
+    }
+
+    /// Current Quinn stream priority of the `ClipboardSync` send stream if opened.
+    pub async fn clipboard_stream_priority(&self) -> Option<i32> {
+        self.clipboard_tx
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.priority().ok())
+    }
+
     // -------------------------------------------------------------------------
     // QUIC Datagram Channels (低延迟、不可靠传输)
     // -------------------------------------------------------------------------
 
-    /// 1. 屏幕视频：自动按当前 QUIC Datagram MTU 分片并发送（不阻塞后续帧）。
+    /// 1. 屏幕视频：一次性预分配连续 `BytesMut` 按当前 QUIC Datagram MTU 零拷贝切片并发送。
     pub fn send_video_frame(
         &self,
         frame_id: u32,
@@ -1154,53 +1346,120 @@ impl RemoteSession {
         let max_dg = self
             .inner
             .max_datagram_size()
-            .unwrap_or(DEFAULT_VIDEO_CHUNK_PAYLOAD + 19);
+            .unwrap_or(DEFAULT_VIDEO_CHUNK_PAYLOAD + VIDEO_CHUNK_HEADER_LEN);
         // VideoChunk header is 19 bytes.
         let max_chunk_payload = max_dg.saturating_sub(24).clamp(256, DEFAULT_VIDEO_CHUNK_PAYLOAD);
-        let chunks =
-            fragment_video_frame(frame_id, pts_us, codec, is_keyframe, payload, max_chunk_payload)?;
-        let count = chunks.len();
-        for chunk in chunks {
-            self.inner.send_datagram(chunk.encode())?;
+        let datagrams = encode_video_frame_datagrams(
+            frame_id,
+            pts_us,
+            codec,
+            is_keyframe,
+            payload,
+            max_chunk_payload,
+        )?;
+        let count = datagrams.len();
+        for dgram in datagrams {
+            self.inner.send_datagram(dgram)?;
         }
         Ok(count)
     }
 
-    /// 1b. 屏幕视频（可靠有序 QUIC Stream，按 H.264 GOP 自动轮转流，彻底消除大帧 Datagram 丢包雪崩与 P 帧花屏）。
+    /// 1b. 屏幕视频（单向可靠有序 QUIC Uni-Stream，按 H.264 GOP 时代栅栏轮转、设置 +50/-10 优先级、
+    /// 旧流滞留 >150ms 主动 reset，并通过 Quinn `write_all_chunks` 单次提交消除拷贝与分散写）。
     pub async fn send_video_frame_stream(
         &self,
         frame_id: u32,
         pts_us: u64,
         codec: VideoCodec,
         is_keyframe: bool,
-        payload: &[u8],
+        payload: impl Into<Bytes>,
     ) -> Result<()> {
+        let payload: Bytes = payload.into();
+        let frame_hdr = encode_video_stream_frame_header(
+            frame_id,
+            pts_us,
+            codec,
+            is_keyframe,
+            payload.len(),
+        )?;
+
         let mut guard = self.video_stream_tx.lock().await;
-        // Rotate to a fresh QUIC stream at every H.264 IDR boundary so an old GOP can never stall a new GOP.
-        if codec == VideoCodec::H264 && is_keyframe {
+        // Rotate to a fresh uni-stream at every H.264 IDR boundary (or codec switch) so an old GOP
+        // can never stall or interleave with a new GOP.
+        let should_rotate = guard
+            .as_ref()
+            .is_some_and(|old| (codec == VideoCodec::H264 && is_keyframe) || old.codec != codec);
+        if should_rotate {
             if let Some(mut old) = guard.take() {
-                let _ = old.finish();
+                if old.last_write_duration > OLD_GOP_STALL_THRESHOLD {
+                    // Old GOP stream already experienced congestion backpressure >150ms: reset immediately.
+                    let _ = old.stream.reset(VIDEO_STREAM_ERR_SUPERSEDED.into());
+                } else {
+                    // Downgrade retiring GOP stream below active video/input/clipboard, finish cleanly,
+                    // and actively reset if unacked tail packets linger past 150ms.
+                    let _ = old.stream.set_priority(STREAM_PRIORITY_VIDEO_STALE);
+                    let _ = old.stream.finish();
+                    tokio::spawn(async move {
+                        if tokio::time::timeout(OLD_GOP_STALL_THRESHOLD, old.stream.stopped())
+                            .await
+                            .is_err()
+                        {
+                            let _ = old.stream.reset(VIDEO_STREAM_ERR_SUPERSEDED.into());
+                        }
+                    });
+                }
             }
         }
+
         if guard.is_none() {
-            let (mut send, _recv) = self.inner.open_bi().await?;
-            write_stream_kind(&mut send, StreamKind::VideoStream).await?;
-            *guard = Some(send);
+            let gop_id = self.next_video_gop_id.fetch_add(1, Ordering::Relaxed);
+            let send = self.inner.open_uni().await?;
+            let _ = send.set_priority(STREAM_PRIORITY_VIDEO_ACTIVE);
+            *guard = Some(ActiveVideoStream {
+                stream: send,
+                gop_id,
+                codec,
+                header_written: false,
+                last_write_duration: Duration::ZERO,
+                hdr_slab: BytesMut::with_capacity(4096),
+            });
         }
-        let send = guard.as_mut().unwrap();
-        if let Err(err) =
-            write_video_stream_frame(send, frame_id, pts_us, codec, is_keyframe, payload).await
-        {
+
+        let active = guard.as_mut().unwrap();
+        active
+            .hdr_slab
+            .reserve(VIDEO_STREAM_HEADER_LEN + VIDEO_STREAM_FRAME_HEADER_LEN);
+        if !active.header_written {
+            active
+                .hdr_slab
+                .extend_from_slice(&encode_video_stream_header(active.gop_id));
+        }
+        active.hdr_slab.extend_from_slice(&frame_hdr);
+        let hdr_bytes = active.hdr_slab.split().freeze();
+
+        let write_start = Instant::now();
+        let write_res = if payload.is_empty() {
+            let mut chunks = [hdr_bytes];
+            active.stream.write_all_chunks(&mut chunks).await
+        } else {
+            let mut chunks = [hdr_bytes, payload];
+            active.stream.write_all_chunks(&mut chunks).await
+        };
+        let write_dur = write_start.elapsed();
+
+        if let Err(err) = write_res {
             *guard = None;
             return Err(err.into());
         }
+        active.header_written = true;
+        active.last_write_duration = write_dur;
         Ok(())
     }
 
     /// Immediately resets the active video stream (used when skipping a stalled GOP under severe congestion).
     pub async fn reset_video_stream(&self) {
         if let Some(mut old) = self.video_stream_tx.lock().await.take() {
-            let _ = old.reset(0u32.into());
+            let _ = old.stream.reset(VIDEO_STREAM_ERR_SUPERSEDED.into());
         }
     }
 
@@ -1322,6 +1581,7 @@ impl RemoteSession {
         let mut guard = self.input_tx.lock().await;
         if guard.is_none() {
             let (mut send, _recv) = self.inner.open_bi().await?;
+            let _ = send.set_priority(STREAM_PRIORITY_INPUT_RELIABLE);
             write_stream_kind(&mut send, StreamKind::InputReliable).await?;
             *guard = Some(send);
         }
@@ -1335,6 +1595,7 @@ impl RemoteSession {
         let mut guard = self.clipboard_tx.lock().await;
         if guard.is_none() {
             let (mut send, _recv) = self.inner.open_bi().await?;
+            let _ = send.set_priority(STREAM_PRIORITY_CLIPBOARD);
             write_stream_kind(&mut send, StreamKind::ClipboardSync).await?;
             *guard = Some(send);
         }
@@ -1355,6 +1616,7 @@ impl RemoteSession {
         let total_size = data.len() as u64;
 
         let (mut send, mut recv) = self.inner.open_bi().await?;
+        let _ = send.set_priority(STREAM_PRIORITY_FILE_TRANSFER);
         write_stream_kind(&mut send, StreamKind::FileTransfer).await?;
         write_file_frame(
             &mut send,
@@ -1445,6 +1707,7 @@ impl RemoteSession {
 
         let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
         let (mut send, mut recv) = self.inner.open_bi().await?;
+        let _ = send.set_priority(STREAM_PRIORITY_FILE_TRANSFER);
         write_stream_kind(&mut send, StreamKind::FileTransfer).await?;
         write_file_frame(
             &mut send,
@@ -1524,6 +1787,31 @@ impl RemoteSession {
 impl Drop for RemoteSession {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Resolves to `true` only once a strictly newer GOP epoch (`> my_gop_id`) has been admitted.
+/// Never returns spuriously so `tokio::select!` never cancels an in-flight stream read unless superseded.
+async fn wait_for_newer_gop(gop_watch: &mut watch::Receiver<u64>, my_gop_id: u64) -> bool {
+    loop {
+        if *gop_watch.borrow_and_update() > my_gop_id {
+            return true;
+        }
+        if gop_watch.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// Resolves only once session shutdown is signaled (or the watch sender drops).
+async fn wait_for_shutdown(shut: &mut watch::Receiver<bool>) {
+    loop {
+        if *shut.borrow_and_update() {
+            return;
+        }
+        if shut.changed().await.is_err() {
+            return;
+        }
     }
 }
 

@@ -886,7 +886,7 @@ async fn run_host(
                                 pkt.pts_us,
                                 pkt.codec,
                                 pkt.is_keyframe,
-                                &pkt.data,
+                                pkt.data,
                             ),
                         )
                         .await;

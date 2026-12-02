@@ -1,11 +1,13 @@
 use bytes::Bytes;
 use p2p_proto::app::{
-    compute_auth_response_hmac, fragment_video_frame, read_auth_control_msg, read_clipboard_msg,
-    read_file_frame, read_reliable_input, read_stream_kind, verify_auth_response_hmac,
-    write_auth_control_msg, write_clipboard_msg, write_file_frame, write_reliable_input,
-    write_stream_kind, AppDatagram, AudioCodec, AuthControlMsg, ClipboardMime, ClipboardSyncMsg,
-    FileTransferFrame, MouseButton, MouseMoveMode, PermissionBits, ReliableInputEvent, StreamKind,
-    VideoCodec, VIDEO_FLAG_KEYFRAME,
+    compute_auth_response_hmac, encode_video_frame_datagrams, fragment_video_frame,
+    read_auth_control_msg, read_clipboard_msg, read_file_frame, read_reliable_input,
+    read_stream_kind, read_video_stream_frame_pooled, read_video_stream_gop_id,
+    verify_auth_response_hmac, write_auth_control_msg, write_clipboard_msg, write_file_frame,
+    write_reliable_input, write_stream_kind, write_video_stream_frame, write_video_stream_header,
+    AppDatagram, AudioCodec, AuthControlMsg, ClipboardMime, ClipboardSyncMsg, FileTransferFrame,
+    MouseButton, MouseMoveMode, PermissionBits, ReliableInputEvent, StreamKind, VideoCodec,
+    VideoFrameBufPool, VIDEO_CHUNK_HEADER_LEN, VIDEO_FLAG_KEYFRAME,
 };
 use p2p_proto::crypto::SessionId;
 use p2p_proto::tls::{
@@ -243,4 +245,94 @@ fn persistent_identity_and_tls13_config_builders() {
 
     let _ = std::fs::remove_dir_all(&dir);
     assert!(PermissionBits::ALL.contains(PermissionBits::FILE_TRANSFER));
+}
+
+#[test]
+fn encode_video_frame_datagrams_single_slab_matches_fragment_encode() {
+    let payload: Vec<u8> = (0..3456).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    let direct = encode_video_frame_datagrams(99, 777_000, VideoCodec::H264, true, &payload, 1000).unwrap();
+    let legacy: Vec<Bytes> = fragment_video_frame(99, 777_000, VideoCodec::H264, true, &payload, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|dg| dg.encode())
+        .collect();
+    assert_eq!(direct, legacy);
+    assert_eq!(direct.len(), 4);
+
+    // Verify all chunks were zero-copy sliced from a single contiguous BytesMut slab.
+    let base = direct[0].as_ptr() as usize;
+    let mut expected_off = 0usize;
+    let mut rebuilt = Vec::with_capacity(payload.len());
+    for (idx, pkt) in direct.iter().enumerate() {
+        assert_eq!(pkt.as_ptr() as usize, base + expected_off);
+        expected_off += pkt.len();
+        match AppDatagram::decode(pkt.clone()).unwrap() {
+            AppDatagram::VideoChunk {
+                frame_id,
+                pts_us,
+                codec,
+                flags,
+                chunk_idx,
+                chunk_count,
+                payload,
+            } => {
+                assert_eq!(frame_id, 99);
+                assert_eq!(pts_us, 777_000);
+                assert_eq!(codec, VideoCodec::H264);
+                assert_eq!(flags, VIDEO_FLAG_KEYFRAME);
+                assert_eq!(chunk_idx, idx as u16);
+                assert_eq!(chunk_count, 4);
+                rebuilt.extend_from_slice(&payload);
+            }
+            other => panic!("expected VideoChunk, got {other:?}"),
+        }
+    }
+    assert_eq!(rebuilt, payload);
+
+    // Empty payload produces a single header-only datagram.
+    let empty = encode_video_frame_datagrams(1, 0, VideoCodec::H264, false, &[], 1000).unwrap();
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].len(), VIDEO_CHUNK_HEADER_LEN);
+}
+
+#[tokio::test]
+async fn video_stream_gop_header_and_pooled_bytesmut_roundtrip() {
+    let mut wire = Vec::new();
+    write_video_stream_header(&mut wire, 42).await.unwrap();
+    let f1 = Bytes::from(vec![0x11u8; 4096]);
+    let f2 = Bytes::from(vec![0x22u8; 8192]);
+    let f3 = Bytes::new();
+    write_video_stream_frame(&mut wire, 1, 1000, VideoCodec::H264, true, f1.clone())
+        .await
+        .unwrap();
+    write_video_stream_frame(&mut wire, 2, 2000, VideoCodec::H264, false, f2.clone())
+        .await
+        .unwrap();
+    write_video_stream_frame(&mut wire, 3, 3000, VideoCodec::H264, false, f3.clone())
+        .await
+        .unwrap();
+
+    let pool = VideoFrameBufPool::new(64 * 1024, 2, 1024 * 1024);
+    assert_eq!(pool.pooled_count(), 0);
+    let mut cur = &wire[..];
+    assert_eq!(read_stream_kind(&mut cur).await.unwrap(), StreamKind::VideoStream);
+    assert_eq!(read_video_stream_gop_id(&mut cur).await.unwrap(), 42);
+
+    {
+        let mut slab = pool.checkout();
+        let r1 = read_video_stream_frame_pooled(&mut cur, &mut slab).await.unwrap();
+        let r2 = read_video_stream_frame_pooled(&mut cur, &mut slab).await.unwrap();
+        let r3 = read_video_stream_frame_pooled(&mut cur, &mut slab).await.unwrap();
+        assert_eq!(r1.frame_id, 1);
+        assert!(r1.is_keyframe);
+        assert_eq!(r1.payload, f1);
+        assert_eq!(r2.frame_id, 2);
+        assert!(!r2.is_keyframe);
+        assert_eq!(r2.payload, f2);
+        assert_eq!(r3.frame_id, 3);
+        assert!(r3.payload.is_empty());
+        // r1 and r2 should be carved from the same reusable slab.
+        assert_eq!(r2.payload.as_ptr() as usize, r1.payload.as_ptr() as usize + r1.payload.len());
+    }
+    assert_eq!(pool.pooled_count(), 1);
 }

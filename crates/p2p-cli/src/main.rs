@@ -196,7 +196,7 @@ async fn main() -> Result<()> {
                                     item = vrx.recv() => {
                                         let Some((fid, pts, codec, kf, data)) = item else { break; };
                                         if stream_remote
-                                            .send_video_frame_stream(fid, pts, codec, kf, &data)
+                                            .send_video_frame_stream(fid, pts, codec, kf, data)
                                             .await
                                             .is_err()
                                         {

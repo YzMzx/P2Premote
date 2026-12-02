@@ -155,6 +155,7 @@ impl P2pNode {
             .mtu_discovery_config(Some(mtu_disc))
             .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
             .keep_alive_interval(Some(Duration::from_secs(5)))
+            .max_concurrent_uni_streams(VarInt::from_u32(256))
             .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
             .receive_window(VarInt::from_u32(8 * 1024 * 1024))
             .send_window(4 * 1024 * 1024)
@@ -556,6 +557,7 @@ impl P2pNode {
             .mtu_discovery_config(Some(mtu_disc))
             .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
             .keep_alive_interval(Some(Duration::from_secs(5)))
+            .max_concurrent_uni_streams(VarInt::from_u32(256))
             .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
             .receive_window(VarInt::from_u32(8 * 1024 * 1024))
             .send_window(4 * 1024 * 1024)
@@ -636,6 +638,14 @@ impl P2pSession {
 
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream)> {
         Ok(self.connection.accept_bi().await?)
+    }
+
+    pub async fn open_uni(&self) -> Result<SendStream> {
+        Ok(self.connection.open_uni().await?)
+    }
+
+    pub async fn accept_uni(&self) -> Result<RecvStream> {
+        Ok(self.connection.accept_uni().await?)
     }
 
     /// Sends an unreliable low-latency QUIC Datagram (RFC 9221 — ideal for video/audio frames).

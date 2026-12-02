@@ -1,8 +1,12 @@
 use crate::crypto::{hmac_tag_16, verify_hmac_tag_16, SessionId};
 use crate::ProtoError;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::IoSlice;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const DGRAM_TAG_VIDEO: u8 = 0x01;
@@ -17,8 +21,27 @@ pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_FILE_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB
 pub const MAX_VIDEO_STREAM_FRAME: usize = 8 * 1024 * 1024; // 8 MiB per encoded frame
 
+/// Wire header size of `AppDatagram::VideoChunk`.
+pub const VIDEO_CHUNK_HEADER_LEN: usize = 19;
+/// Wire header size of a `StreamKind::VideoStream` uni-stream: `[StreamKind (1B)][gop_id: u64 BE (8B)]`.
+pub const VIDEO_STREAM_HEADER_LEN: usize = 9;
+/// Wire header size of each framed packet inside `StreamKind::VideoStream`.
+pub const VIDEO_STREAM_FRAME_HEADER_LEN: usize = 18;
+
 /// Recommended payload per VideoChunk inside a SAFE_QUIC_MTU (1200B) QUIC Datagram.
 pub const DEFAULT_VIDEO_CHUNK_PAYLOAD: usize = 1080;
+
+/// QUIC stream priority tiers (`quinn::SendStream::set_priority`; higher values transmit first).
+pub const STREAM_PRIORITY_AUTH_CONTROL: i32 = 100;
+pub const STREAM_PRIORITY_INPUT_RELIABLE: i32 = 100;
+pub const STREAM_PRIORITY_VIDEO_ACTIVE: i32 = 50;
+pub const STREAM_PRIORITY_VIDEO_STALE: i32 = -10;
+pub const STREAM_PRIORITY_CLIPBOARD: i32 = 0;
+pub const STREAM_PRIORITY_FILE_TRANSFER: i32 = -50;
+
+/// QUIC application error codes for `StreamKind::VideoStream` STOP_SENDING / RESET_STREAM.
+pub const VIDEO_STREAM_ERR_UNAUTHORIZED: u32 = 0x02;
+pub const VIDEO_STREAM_ERR_SUPERSEDED: u32 = 0x10;
 
 /// Permission bitmask negotiated on the AuthControl stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,7 +391,66 @@ impl AppDatagram {
     }
 }
 
+/// Encodes an entire video frame directly into MTU-safe wire-ready QUIC Datagram `Bytes`
+/// using a single pre-allocated contiguous `BytesMut` slab + zero-copy `split_to().freeze()`.
+///
+/// Eliminates the double allocation & double copy of `fragment_video_frame()` + `encode()`.
+pub fn encode_video_frame_datagrams(
+    frame_id: u32,
+    pts_us: u64,
+    codec: VideoCodec,
+    is_keyframe: bool,
+    frame_data: &[u8],
+    max_chunk_payload: usize,
+) -> Result<Vec<Bytes>, ProtoError> {
+    let chunk_size = max_chunk_payload.max(64);
+    let flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+
+    let total = if frame_data.is_empty() {
+        1
+    } else {
+        frame_data.len().div_ceil(chunk_size)
+    };
+    if total > u16::MAX as usize {
+        return Err(ProtoError::PayloadTooLarge {
+            actual: frame_data.len(),
+            max: chunk_size * (u16::MAX as usize),
+        });
+    }
+
+    let chunk_count = total as u16;
+    let total_wire_bytes = total * VIDEO_CHUNK_HEADER_LEN + frame_data.len();
+    let mut slab = BytesMut::with_capacity(total_wire_bytes);
+    let mut prefix = [0u8; 15];
+    prefix[0] = DGRAM_TAG_VIDEO;
+    prefix[1..5].copy_from_slice(&frame_id.to_be_bytes());
+    prefix[5..13].copy_from_slice(&pts_us.to_be_bytes());
+    prefix[13] = codec as u8;
+    prefix[14] = flags;
+    let chunk_count_be = chunk_count.to_be_bytes();
+
+    let mut out = Vec::with_capacity(total);
+    if frame_data.is_empty() {
+        slab.put_slice(&prefix);
+        slab.put_slice(&0u16.to_be_bytes());
+        slab.put_slice(&chunk_count_be);
+        out.push(slab.split_to(VIDEO_CHUNK_HEADER_LEN).freeze());
+        return Ok(out);
+    }
+
+    for (i, slice) in frame_data.chunks(chunk_size).enumerate() {
+        let pkt_len = VIDEO_CHUNK_HEADER_LEN + slice.len();
+        slab.put_slice(&prefix);
+        slab.put_slice(&(i as u16).to_be_bytes());
+        slab.put_slice(&chunk_count_be);
+        slab.put_slice(slice);
+        out.push(slab.split_to(pkt_len).freeze());
+    }
+    Ok(out)
+}
+
 /// Splits an encoded video frame into MTU-safe `AppDatagram::VideoChunk` packets.
+/// Shares a single backing `Bytes` allocation across all chunks via zero-copy slicing.
 pub fn fragment_video_frame(
     frame_id: u32,
     pts_us: u64,
@@ -398,19 +480,23 @@ pub fn fragment_video_frame(
         });
     }
     let chunk_count = total as u16;
-    Ok(frame_data
-        .chunks(chunk_size)
-        .enumerate()
-        .map(|(i, slice)| AppDatagram::VideoChunk {
+    let shared = Bytes::copy_from_slice(frame_data);
+    let mut out = Vec::with_capacity(total);
+    let mut offset = 0usize;
+    for i in 0..total {
+        let end = (offset + chunk_size).min(shared.len());
+        out.push(AppDatagram::VideoChunk {
             frame_id,
             pts_us,
             codec,
             flags,
             chunk_idx: i as u16,
             chunk_count,
-            payload: Bytes::copy_from_slice(slice),
-        })
-        .collect())
+            payload: shared.slice(offset..end),
+        });
+        offset = end;
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -1102,7 +1188,7 @@ pub async fn read_file_frame<R: AsyncRead + Unpin>(
     }
 }
 
-/// Complete encoded video frame carried over a reliable `StreamKind::VideoStream` QUIC stream.
+/// Complete encoded video frame carried over a reliable `StreamKind::VideoStream` QUIC uni-stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoStreamFrame {
     pub frame_id: u32,
@@ -1112,40 +1198,195 @@ pub struct VideoStreamFrame {
     pub payload: Bytes,
 }
 
-/// Writes a framed video packet on `StreamKind::VideoStream`:
+/// Encodes the 9-byte `StreamKind::VideoStream` uni-stream header:
+/// `[StreamKind::VideoStream (1B)][gop_id: u64 BE (8B)]`.
+#[inline]
+pub fn encode_video_stream_header(gop_id: u64) -> [u8; VIDEO_STREAM_HEADER_LEN] {
+    let mut buf = [0u8; VIDEO_STREAM_HEADER_LEN];
+    buf[0] = StreamKind::VideoStream as u8;
+    buf[1..9].copy_from_slice(&gop_id.to_be_bytes());
+    buf
+}
+
+/// Writes `[StreamKind::VideoStream][gop_id]` in a single write.
+pub async fn write_video_stream_header<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    gop_id: u64,
+) -> Result<(), ProtoError> {
+    let hdr = encode_video_stream_header(gop_id);
+    writer.write_all(&hdr).await?;
+    Ok(())
+}
+
+/// Reads the 8-byte monotonic `gop_id` immediately following `StreamKind::VideoStream`.
+pub async fn read_video_stream_gop_id<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<u64, ProtoError> {
+    let mut buf = [0u8; 8];
+    reader.read_exact(&mut buf).await?;
+    Ok(u64::from_be_bytes(buf))
+}
+
+/// Encodes the 18-byte per-frame header for `StreamKind::VideoStream`:
+/// `[u32 payload_len][u32 frame_id][u64 pts_us][u8 codec][u8 flags]`.
+#[inline]
+pub fn encode_video_stream_frame_header(
+    frame_id: u32,
+    pts_us: u64,
+    codec: VideoCodec,
+    is_keyframe: bool,
+    payload_len: usize,
+) -> Result<[u8; VIDEO_STREAM_FRAME_HEADER_LEN], ProtoError> {
+    if payload_len > MAX_VIDEO_STREAM_FRAME {
+        return Err(ProtoError::PayloadTooLarge {
+            actual: payload_len,
+            max: MAX_VIDEO_STREAM_FRAME,
+        });
+    }
+    let mut hdr = [0u8; VIDEO_STREAM_FRAME_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    hdr[4..8].copy_from_slice(&frame_id.to_be_bytes());
+    hdr[8..16].copy_from_slice(&pts_us.to_be_bytes());
+    hdr[16] = codec as u8;
+    hdr[17] = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+    Ok(hdr)
+}
+
+/// Writes a framed video packet on `StreamKind::VideoStream` using a single vectored submission:
 /// `[u32 payload_len][u32 frame_id][u64 pts_us][u8 codec][u8 flags][payload]`.
+///
+/// Accepts `Bytes` so callers avoid extra copies; for `quinn::SendStream`, callers pair
+/// `encode_video_stream_frame_header` with `SendStream::write_all_chunks(&mut [hdr, payload])`.
 pub async fn write_video_stream_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame_id: u32,
     pts_us: u64,
     codec: VideoCodec,
     is_keyframe: bool,
-    payload: &[u8],
+    payload: Bytes,
 ) -> Result<(), ProtoError> {
-    if payload.len() > MAX_VIDEO_STREAM_FRAME {
-        return Err(ProtoError::PayloadTooLarge {
-            actual: payload.len(),
-            max: MAX_VIDEO_STREAM_FRAME,
-        });
+    let hdr = encode_video_stream_frame_header(frame_id, pts_us, codec, is_keyframe, payload.len())?;
+    if payload.is_empty() {
+        writer.write_all(&hdr).await?;
+        return Ok(());
     }
-    let mut hdr = [0u8; 18];
-    hdr[0..4].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    hdr[4..8].copy_from_slice(&frame_id.to_be_bytes());
-    hdr[8..16].copy_from_slice(&pts_us.to_be_bytes());
-    hdr[16] = codec as u8;
-    hdr[17] = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
-    writer.write_all(&hdr).await?;
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
+    let mut hdr_off = 0usize;
+    let mut pay_off = 0usize;
+    while hdr_off < hdr.len() || pay_off < payload.len() {
+        let n = if hdr_off < hdr.len() {
+            let bufs = [IoSlice::new(&hdr[hdr_off..]), IoSlice::new(&payload[pay_off..])];
+            writer.write_vectored(&bufs).await?
+        } else {
+            writer.write(&payload[pay_off..]).await?
+        };
+        if n == 0 {
+            return Err(ProtoError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole VideoStreamFrame",
+            )));
+        }
+        let hdr_rem = hdr.len() - hdr_off;
+        if n <= hdr_rem {
+            hdr_off += n;
+        } else {
+            hdr_off = hdr.len();
+            pay_off += n - hdr_rem;
+        }
     }
     Ok(())
 }
 
-/// Reads one framed video packet from `StreamKind::VideoStream`.
-pub async fn read_video_stream_frame<R: AsyncRead + Unpin>(
+/// Reusable `BytesMut` slab pool for `StreamKind::VideoStream` receivers.
+///
+/// Eliminates per-frame `vec![0u8; payload_len]` allocations and zero-fill overhead:
+/// `read_video_stream_frame_pooled` reads directly into uninitialized spare capacity via
+/// `AsyncReadExt::read_buf` and yields zero-copy `Bytes` slices via `split_to().freeze()`.
+#[derive(Debug, Clone)]
+pub struct VideoFrameBufPool {
+    slabs: Arc<Mutex<Vec<BytesMut>>>,
+    initial_slab_cap: usize,
+    max_pooled_slabs: usize,
+    max_retained_cap: usize,
+}
+
+impl Default for VideoFrameBufPool {
+    fn default() -> Self {
+        Self::new(512 * 1024, 4, 4 * 1024 * 1024)
+    }
+}
+
+impl VideoFrameBufPool {
+    pub fn new(initial_slab_cap: usize, max_pooled_slabs: usize, max_retained_cap: usize) -> Self {
+        Self {
+            slabs: Arc::new(Mutex::new(Vec::with_capacity(max_pooled_slabs))),
+            initial_slab_cap: initial_slab_cap.max(4096),
+            max_pooled_slabs: max_pooled_slabs.max(1),
+            max_retained_cap: max_retained_cap.max(initial_slab_cap.max(4096)),
+        }
+    }
+
+    pub fn checkout(&self) -> PooledBytesMut {
+        let slab = self
+            .slabs
+            .lock()
+            .pop()
+            .unwrap_or_else(|| BytesMut::with_capacity(self.initial_slab_cap));
+        PooledBytesMut {
+            slab: Some(slab),
+            pool: self.clone(),
+        }
+    }
+
+    pub fn pooled_count(&self) -> usize {
+        self.slabs.lock().len()
+    }
+
+    fn checkin(&self, mut slab: BytesMut) {
+        slab.clear();
+        if slab.capacity() < 4096 || slab.capacity() > self.max_retained_cap {
+            return;
+        }
+        let mut guard = self.slabs.lock();
+        if guard.len() < self.max_pooled_slabs {
+            guard.push(slab);
+        }
+    }
+}
+
+/// RAII guard for a checked-out `BytesMut` slab from `VideoFrameBufPool`.
+pub struct PooledBytesMut {
+    slab: Option<BytesMut>,
+    pool: VideoFrameBufPool,
+}
+
+impl Deref for PooledBytesMut {
+    type Target = BytesMut;
+    fn deref(&self) -> &Self::Target {
+        self.slab.as_ref().expect("PooledBytesMut slab present")
+    }
+}
+
+impl DerefMut for PooledBytesMut {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.slab.as_mut().expect("PooledBytesMut slab present")
+    }
+}
+
+impl Drop for PooledBytesMut {
+    fn drop(&mut self) {
+        if let Some(slab) = self.slab.take() {
+            self.pool.checkin(slab);
+        }
+    }
+}
+
+/// Reads one framed video packet from `StreamKind::VideoStream` directly into a reusable
+/// `BytesMut` slab without per-frame heap allocation or zero-initialization.
+pub async fn read_video_stream_frame_pooled<R: AsyncRead + Unpin>(
     reader: &mut R,
+    slab: &mut BytesMut,
 ) -> Result<VideoStreamFrame, ProtoError> {
-    let mut hdr = [0u8; 18];
+    let mut hdr = [0u8; VIDEO_STREAM_FRAME_HEADER_LEN];
     reader.read_exact(&mut hdr).await?;
     let payload_len = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as usize;
     if payload_len > MAX_VIDEO_STREAM_FRAME {
@@ -1158,17 +1399,41 @@ pub async fn read_video_stream_frame<R: AsyncRead + Unpin>(
     let pts_us = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
     let codec = VideoCodec::try_from(hdr[16])?;
     let is_keyframe = (hdr[17] & VIDEO_FLAG_KEYFRAME) != 0;
-    let mut buf = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut buf).await?;
-    }
+
+    let payload = if payload_len == 0 {
+        Bytes::new()
+    } else {
+        slab.clear();
+        slab.reserve(payload_len);
+        let mut limited = reader.take(payload_len as u64);
+        while slab.len() < payload_len {
+            let n = limited.read_buf(slab).await?;
+            if n == 0 {
+                slab.clear();
+                return Err(ProtoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading VideoStreamFrame payload",
+                )));
+            }
+        }
+        slab.split_to(payload_len).freeze()
+    };
+
     Ok(VideoStreamFrame {
         frame_id,
         pts_us,
         codec,
         is_keyframe,
-        payload: Bytes::from(buf),
+        payload,
     })
+}
+
+/// Reads one framed video packet from `StreamKind::VideoStream` (convenience wrapper).
+pub async fn read_video_stream_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<VideoStreamFrame, ProtoError> {
+    let mut slab = BytesMut::new();
+    read_video_stream_frame_pooled(reader, &mut slab).await
 }
 
 /// Compact RGBA8888 pixel-run RLE encoder for hardware cursor bitmaps.
