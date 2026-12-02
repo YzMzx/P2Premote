@@ -49,6 +49,9 @@ pub fn spawn_session_prober(
 
         let start = Instant::now();
         let mut tick_count: u64 = 0;
+        // Scale initial rapid punch burst with signaling RTT so high-RTT WAN peers
+        // stay in rapid simultaneous-open mode across at least 2 full signaling RTTs.
+        let rapid_ticks: u64 = (((signal_rtt_ms as u64) * 2 + 600) / 40).clamp(15, 45);
         let mut predictive_cursor: usize = 0;
         let mut last_pred_version: u64 = u64::MAX;
         let mut birthday_rounds_sent: u32 = 0;
@@ -152,7 +155,7 @@ pub fn spawn_session_prober(
                     continue;
                 }
 
-                let should_send = if tick_count < 15 {
+                let should_send = if tick_count < rapid_ticks {
                     true
                 } else {
                     match state {
@@ -300,7 +303,7 @@ pub fn spawn_session_prober(
             path_manager.check_timeouts(session_id);
 
             tick_count += 1;
-            let interval = if tick_count < 14 {
+            let interval = if tick_count < rapid_ticks {
                 // Rapid initial simultaneous-open hole-punch burst
                 Duration::from_millis(40)
             } else {

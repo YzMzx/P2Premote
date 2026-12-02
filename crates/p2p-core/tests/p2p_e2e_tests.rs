@@ -1402,3 +1402,101 @@ async fn test_real_os_p4_udp_relay_inplace_memmove_and_stack_tx_bulk() {
         "expected real OS P4 UDP relay packets forwarded"
     );
 }
+
+/// Regression test for high-RTT WAN/relay links (~400ms E2E RTT):
+/// verifies that RTT-adaptive GOP drain threshold never prematurely resets in-flight GOP streams
+/// at 150ms, and that video frames stream cleanly across multiple GOP rotations!
+#[tokio::test]
+async fn test_high_rtt_video_uni_stream_delivers_frames_without_premature_reset() {
+    use p2p_core::remote_session::RemoteSession;
+    use p2p_proto::app::{PermissionBits, VideoCodec};
+
+    let srv = start_server(ServerConfig::default()).await.unwrap();
+    let server_addrs = vec![srv.probe_addr, srv.relay_udp_addr];
+
+    let ctrl_a = new_fault_controls();
+    ctrl_a.direct_delay_ms.store(200, Ordering::Relaxed); // 200ms each way => ~400ms E2E RTT!
+    let ctrl_b = new_fault_controls();
+    ctrl_b.direct_delay_ms.store(200, Ordering::Relaxed);
+
+    let nat_a = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(71, 57001),
+        server_addrs.clone(),
+        ctrl_a,
+    )
+    .await
+    .unwrap();
+    let nat_b = SimNatTransport::new(
+        NatProfile::PortRestrictedCone,
+        fake_lan_addr(72, 57002),
+        server_addrs,
+        ctrl_b,
+    )
+    .await
+    .unwrap();
+
+    let mut cfg_a = NodeConfig::new("hrtt-client", srv.signal_addr);
+    cfg_a.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_a.probe_v4_addr = Some(srv.probe_addr);
+    cfg_a.gather_system_interfaces = false;
+    cfg_a.udp_v6_bind = None;
+    cfg_a.custom_v4_transport = Some(nat_a);
+
+    let mut cfg_b = NodeConfig::new("hrtt-host", srv.signal_addr);
+    cfg_b.server_cert_fp = Some(srv.tls_cert_fp);
+    cfg_b.probe_v4_addr = Some(srv.probe_addr);
+    cfg_b.gather_system_interfaces = false;
+    cfg_b.udp_v6_bind = None;
+    cfg_b.custom_v4_transport = Some(nat_b);
+
+    let node_a = P2pNode::start(cfg_a).await.unwrap();
+    let node_b = P2pNode::start(cfg_b).await.unwrap();
+
+    let (sess_a, sess_b) = tokio::join!(node_a.connect("hrtt-host"), node_b.accept());
+    let (sess_a, sess_b) = (sess_a.unwrap(), sess_b.unwrap());
+
+    let (cli_res, host_res) = tokio::join!(
+        RemoteSession::connect_client(sess_a, "viewer", "secret", PermissionBits::ALL),
+        RemoteSession::accept_host(sess_b, "secret", PermissionBits::ALL),
+    );
+    let (_cli, mut cli_ch) = cli_res.unwrap();
+    let (host, _host_ch) = host_res.unwrap();
+
+    // Send 2 GOPs (IDR + P-frame each, 24 KB IDRs) over ~400ms RTT link.
+    // Previously hardcoded 150ms OLD_GOP_STALL_THRESHOLD would abort GOP #1 before ACK!
+    let idr1 = vec![0xAAu8; 24 * 1024];
+    let p1 = vec![0xBBu8; 4 * 1024];
+    let idr2 = vec![0xCCu8; 24 * 1024];
+    host.send_video_frame_stream(1, 1000, VideoCodec::H264, true, idr1)
+        .await
+        .unwrap();
+    host.send_video_frame_stream(2, 34_000, VideoCodec::H264, false, p1)
+        .await
+        .unwrap();
+    // Wait briefly so GOP #1 is in-flight, then rotate to GOP #2
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    host.send_video_frame_stream(3, 120_000, VideoCodec::H264, true, idr2)
+        .await
+        .unwrap();
+
+    // Client must receive at least the latest GOP #2 IDR cleanly within 3s (never 0 FPS!).
+    let mut got_ids = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, cli_ch.video_rx.recv()).await {
+            Ok(Some(f)) => {
+                got_ids.push(f.frame_id);
+                if f.frame_id == 3 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        got_ids.contains(&3),
+        "high-RTT video uni-stream must deliver IDR frames without premature 150ms reset; got {got_ids:?}"
+    );
+}

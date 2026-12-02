@@ -102,11 +102,26 @@ impl NodeConfig {
 }
 
 const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Short retry TTL when a configured IPv4 address probe failed (e.g. lossy high-RTT WAN),
+/// preventing a transient startup packet drop from poisoning P3 NAT punching for 30s.
+const FAILED_PROBE_CACHE_TTL: Duration = Duration::from_secs(2);
 
 struct CachedCandidates {
     candidates: Vec<Candidate>,
     nat_hint: NatMappingKind,
+    probe_succeeded: bool,
     refreshed_at: Instant,
+}
+
+impl CachedCandidates {
+    fn is_fresh(&self) -> bool {
+        let ttl = if self.probe_succeeded {
+            CANDIDATE_CACHE_TTL
+        } else {
+            FAILED_PROBE_CACHE_TTL
+        };
+        self.refreshed_at.elapsed() < ttl
+    }
 }
 
 /// Background-refreshed cache of local interface + reflexive UDP candidates and NAT profile.
@@ -131,23 +146,37 @@ impl CandidateCache {
         }
     }
 
+    fn has_reflexive_v4(candidates: &[Candidate]) -> bool {
+        candidates.iter().any(|c| {
+            c.addr.is_ipv4()
+                && matches!(
+                    c.priority,
+                    p2p_proto::priority::PathPriority::UdpNatPunch
+                        | p2p_proto::priority::PathPriority::PublicIpv4Direct
+                )
+        })
+    }
+
     async fn get(&self) -> (Vec<Candidate>, NatMappingKind) {
         if let Some(c) = self.state.read().as_ref() {
-            if c.refreshed_at.elapsed() < CANDIDATE_CACHE_TTL {
+            if c.is_fresh() {
                 return (c.candidates.clone(), c.nat_hint);
             }
         }
         let _guard = self.refresh_lock.lock().await;
         if let Some(c) = self.state.read().as_ref() {
-            if c.refreshed_at.elapsed() < CANDIDATE_CACHE_TTL {
+            if c.is_fresh() {
                 return (c.candidates.clone(), c.nat_hint);
             }
         }
         let (candidates, nat_hint) =
             gather_all_candidates(&self.cfg, &self.mux, self.probe_v4_alt).await;
+        let probe_succeeded =
+            self.cfg.probe_v4_addr.is_none() || Self::has_reflexive_v4(&candidates);
         *self.state.write() = Some(CachedCandidates {
             candidates: candidates.clone(),
             nat_hint,
+            probe_succeeded,
             refreshed_at: Instant::now(),
         });
         (candidates, nat_hint)
@@ -157,9 +186,12 @@ impl CandidateCache {
         let _guard = self.refresh_lock.lock().await;
         let (candidates, nat_hint) =
             gather_all_candidates(&self.cfg, &self.mux, self.probe_v4_alt).await;
+        let probe_succeeded =
+            self.cfg.probe_v4_addr.is_none() || Self::has_reflexive_v4(&candidates);
         *self.state.write() = Some(CachedCandidates {
             candidates,
             nat_hint,
+            probe_succeeded,
             refreshed_at: Instant::now(),
         });
     }
@@ -1044,9 +1076,10 @@ async fn gather_all_candidates(
     cands.extend(cfg.extra_candidates.iter().cloned());
 
     // Probe IPv4 (dual-port for NAT mapping/stride classification) and IPv6 in parallel!
+    // Use an 1800ms budget so high-RTT (500ms+) / lossy WAN probe servers reliably succeed.
     let v4_fut = async {
         if let Some(probe_v4) = cfg.probe_v4_addr {
-            mux.probe_dual_port_v4(probe_v4, probe_v4_alt, Duration::from_millis(900))
+            mux.probe_dual_port_v4(probe_v4, probe_v4_alt, Duration::from_millis(1800))
                 .await
         } else {
             (None, NatMappingKind::Unknown)
@@ -1054,7 +1087,7 @@ async fn gather_all_candidates(
     };
     let v6_fut = async {
         if let Some(probe_v6) = cfg.probe_v6_addr {
-            mux.probe_public_address(probe_v6, Duration::from_millis(900))
+            mux.probe_public_address(probe_v6, Duration::from_millis(1500))
                 .await
                 .ok()
         } else {

@@ -478,8 +478,14 @@ async fn run_client(
         let mut last_pli: Option<Instant> = None;
         while let Some(frame) = channels.video_rx.recv().await {
             if dq_feeder.push(frame) {
+                let pli_cooldown = pli_remote
+                    .quic_stats()
+                    .path
+                    .rtt
+                    .mul_f32(2.0)
+                    .clamp(Duration::from_millis(500), Duration::from_millis(2500));
                 let ok_pli = last_pli
-                    .map(|t| t.elapsed() >= Duration::from_millis(500))
+                    .map(|t| t.elapsed() >= pli_cooldown)
                     .unwrap_or(true);
                 if ok_pli {
                     last_pli = Some(Instant::now());
@@ -866,10 +872,12 @@ async fn run_host(
             params.encoder_pref,
         )));
 
-        // Dedicated async video stream writer with bounded queue (eliminates UDP datagram burst loss!)
+        // Dedicated async video stream writer with bounded queue and RTT-adaptive stall budget.
         let (vtx, mut vrx) = mpsc::channel::<OutboundVideoPacket>(4);
+        let stream_stalls = Arc::new(AtomicU64::new(0));
         let stream_remote = Arc::clone(&remote);
         let stream_kf = Arc::clone(&keyframe_req);
+        let stream_stalls_tx = Arc::clone(&stream_stalls);
         let mut stream_stop = sess_stop_rx.clone();
         tokio::spawn(async move {
             loop {
@@ -879,8 +887,14 @@ async fn run_host(
                     }
                     pkt = vrx.recv() => {
                         let Some(pkt) = pkt else { break; };
+                        // Scale write stall timeout with live QUIC RTT (4x RTT, clamped 1.5s..6s) so
+                        // high-RTT P4/P5 relays never abort IDRs mid-flight in an infinite reset loop!
+                        let rtt = stream_remote.quic_stats().path.rtt;
+                        let write_timeout = rtt
+                            .mul_f32(4.0)
+                            .clamp(Duration::from_millis(1500), Duration::from_secs(6));
                         let send_res = tokio::time::timeout(
-                            Duration::from_millis(600),
+                            write_timeout,
                             stream_remote.send_video_frame_stream(
                                 pkt.frame_id,
                                 pkt.pts_us,
@@ -897,8 +911,12 @@ async fn run_host(
                                 break;
                             }
                             Err(_) => {
-                                // Stall detected: reset stream and jump to a fresh IDR keyframe.
-                                warn!("host video stream write stalled >600ms; resetting GOP stream");
+                                warn!(
+                                    timeout_ms = write_timeout.as_millis(),
+                                    rtt_ms = rtt.as_millis(),
+                                    "host video stream write stalled; resetting GOP stream and notifying ABR"
+                                );
+                                stream_stalls_tx.fetch_add(1, Ordering::Relaxed);
                                 stream_remote.reset_video_stream().await;
                                 stream_kf.store(true, Ordering::Relaxed);
                             }
@@ -943,6 +961,7 @@ async fn run_host(
         let vid_stop = sess_stop_rx.clone();
         let vid_kf = Arc::clone(&keyframe_req);
         let vid_prof = Arc::clone(&profile);
+        let vid_stalls = Arc::clone(&stream_stalls);
         std::thread::spawn(move || {
             let _timer = HighResTimerGuard::new();
             let mut capturer = match ScreenCapturer::new(0) {
@@ -956,7 +975,18 @@ async fn run_host(
             let dxgi_ctx = capturer.dxgi_device_context();
             vid_shared.push_log(format!("[Capture] backend: {}", capturer.backend_name()));
             let (mut max_w, mut max_h, mut fps, mut target_kbps, mut cur_pref) = *vid_prof.lock();
-            let mut cur_abr_kbps = target_kbps;
+            // Start conservatively on Relay (P4/P5) or high-RTT links (>250ms) so initial IDRs
+            // don't immediately blow up relay queues and stall; ABR ramps back up when healthy.
+            let init_is_relay = vid_remote
+                .active_path()
+                .map(|p| !p.priority.is_direct())
+                .unwrap_or(false);
+            let init_rtt_ms = vid_remote.quic_stats().path.rtt.as_secs_f64() * 1000.0;
+            let mut cur_abr_kbps = if init_is_relay || init_rtt_ms > 250.0 {
+                target_kbps.min(1000)
+            } else {
+                target_kbps
+            };
             let mut encoder = AutoVideoEncoder::new(cur_pref, cur_abr_kbps, fps);
             if let Some(ref ctx) = dxgi_ctx {
                 encoder.attach_dxgi_manager(ctx.clone());
@@ -965,10 +995,14 @@ async fn run_host(
             let mut cursor_seq = 1u32;
             let mut sent_frames = 0u32;
             let mut skipped_static = 0u32;
+            let mut queue_drops = 0u32;
             let mut sent_bytes = 0usize;
+            let mut pending_idr_after_drop = false;
+            let mut last_idr_ts = Instant::now() - Duration::from_secs(10);
             let mut stat_ts = Instant::now();
             let mut last_sent_ts = Instant::now() - Duration::from_secs(10);
             let mut last_lost_pkts = vid_remote.quic_stats().path.lost_packets;
+            let mut last_stalls = vid_stalls.load(Ordering::Relaxed);
             let mut last_logged_codec = String::new();
             let mut bgra_buf: Vec<u8> = Vec::with_capacity((max_w * max_h * 4) as usize);
             let mut last_cpu_dims: Option<(u32, u32)> = None;
@@ -991,16 +1025,47 @@ async fn run_host(
                         encoder.set_profile(cur_abr_kbps, fps);
                     }
                 }
-                let force_kf = vid_kf.swap(false, Ordering::Relaxed);
-                if force_kf {
-                    encoder.request_keyframe();
+                // Backpressure: if async video stream queue is full, skip encoding to avoid
+                // IDR storms & bufferbloat, while still letting the 1s ABR controller slash bitrate!
+                if vtx.capacity() == 0 {
+                    queue_drops = queue_drops.saturating_add(1);
+                    if stat_ts.elapsed() >= Duration::from_secs(1) {
+                        let secs = stat_ts.elapsed().as_secs_f32();
+                        *vid_shared.fps.lock() = sent_frames as f32 / secs;
+                        *vid_shared.mbps.lock() = (sent_bytes as f32 * 8.0) / (secs * 1_000_000.0);
+                        let qstats = vid_remote.quic_stats();
+                        let delta_lost = qstats.path.lost_packets.saturating_sub(last_lost_pkts);
+                        last_lost_pkts = qstats.path.lost_packets;
+                        let cur_stalls = vid_stalls.load(Ordering::Relaxed);
+                        let _delta_stalls = cur_stalls.saturating_sub(last_stalls);
+                        last_stalls = cur_stalls;
+                        let lowered = ((cur_abr_kbps as f32) * 0.65) as u32;
+                        cur_abr_kbps = lowered.max(200);
+                        encoder.set_bitrate(cur_abr_kbps);
+                        let _ = delta_lost;
+                        sent_frames = 0;
+                        skipped_static = 0;
+                        queue_drops = 0;
+                        sent_bytes = 0;
+                        stat_ts = Instant::now();
+                        vid_wake();
+                    }
+                    std::thread::sleep(Duration::from_millis(12));
+                    continue;
                 }
 
-                // Backpressure: if async video stream queue is completely full, still wait briefly
-                // without wasting GPU/CPU encoding frames into bufferbloat.
-                if vtx.capacity() == 0 {
-                    std::thread::sleep(Duration::from_millis(4));
-                    continue;
+                let live_rtt = vid_remote.quic_stats().path.rtt;
+                let min_idr_interval = live_rtt
+                    .mul_f32(2.5)
+                    .clamp(Duration::from_millis(800), Duration::from_secs(3));
+                let mut force_kf = vid_kf.swap(false, Ordering::Relaxed);
+                if pending_idr_after_drop && last_idr_ts.elapsed() >= min_idr_interval {
+                    force_kf = true;
+                    pending_idr_after_drop = false;
+                }
+                if force_kf {
+                    encoder.request_keyframe();
+                    last_idr_ts = Instant::now();
                 }
 
                 let prefer_gpu = encoder.wants_gpu_nv12();
@@ -1100,8 +1165,11 @@ async fn run_host(
                                         last_sent_ts = Instant::now();
                                     }
                                     Err(mpsc::error::TrySendError::Full(_)) => {
+                                        queue_drops = queue_drops.saturating_add(1);
                                         if pkt.codec == VideoCodec::H264 {
-                                            encoder.request_keyframe();
+                                            // Defer a single recovery IDR until queue drains & cooldown elapses
+                                            // instead of spamming IDRs every 33ms!
+                                            pending_idr_after_drop = true;
                                         }
                                         break;
                                     }
@@ -1130,15 +1198,32 @@ async fn run_host(
                     *vid_shared.fps.lock() = sent_frames as f32 / secs;
                     *vid_shared.mbps.lock() = (sent_bytes as f32 * 8.0) / (secs * 1_000_000.0);
 
-                    // Lightweight AIMD adaptive bitrate based on QUIC packet loss telemetry
+                    // Congestion-, RTT-, and stall-aware AIMD adaptive bitrate controller
                     let qstats = vid_remote.quic_stats();
                     let delta_lost = qstats.path.lost_packets.saturating_sub(last_lost_pkts);
                     last_lost_pkts = qstats.path.lost_packets;
-                    if delta_lost > 12 {
-                        let lowered = ((cur_abr_kbps as f32) * 0.85) as u32;
-                        cur_abr_kbps = lowered.max(500);
+                    let cur_stalls = vid_stalls.load(Ordering::Relaxed);
+                    let delta_stalls = cur_stalls.saturating_sub(last_stalls);
+                    last_stalls = cur_stalls;
+                    let rtt_ms = qstats.path.rtt.as_secs_f64() * 1000.0;
+                    let severe_congestion = delta_stalls > 0
+                        || queue_drops >= 3
+                        || delta_lost > 12
+                        || (rtt_ms > 350.0 && (delta_lost > 2 || queue_drops > 0));
+                    if severe_congestion {
+                        let factor = if delta_stalls > 0 || queue_drops >= 3 {
+                            0.65
+                        } else {
+                            0.80
+                        };
+                        let lowered = ((cur_abr_kbps as f32) * factor) as u32;
+                        cur_abr_kbps = lowered.max(200);
                         encoder.set_bitrate(cur_abr_kbps);
-                    } else if delta_lost == 0 && cur_abr_kbps < target_kbps {
+                    } else if delta_lost == 0
+                        && queue_drops == 0
+                        && delta_stalls == 0
+                        && cur_abr_kbps < target_kbps
+                    {
                         let raised = ((cur_abr_kbps as f32) * 1.10).ceil() as u32;
                         cur_abr_kbps = raised.min(target_kbps);
                         encoder.set_bitrate(cur_abr_kbps);
@@ -1146,6 +1231,7 @@ async fn run_host(
 
                     sent_frames = 0;
                     skipped_static = 0;
+                    queue_drops = 0;
                     sent_bytes = 0;
                     stat_ts = Instant::now();
                     vid_wake();

@@ -41,8 +41,9 @@ pub struct ReassembledVideoFrame {
     pub chunk_count: u16,
 }
 
-/// Threshold above which a superseded old-GOP video stream is actively reset instead of finished.
-const OLD_GOP_STALL_THRESHOLD: Duration = Duration::from_millis(150);
+/// Minimum threshold before a superseded old-GOP video stream is actively reset (scaled upward with RTT).
+const OLD_GOP_STALL_MIN: Duration = Duration::from_millis(250);
+const OLD_GOP_STALL_MAX: Duration = Duration::from_secs(3);
 
 /// Live video receive counters for diagnostics (distinguishes stream vs datagram delivery, incomplete drops & stale GOP stops).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1391,16 +1392,19 @@ impl RemoteSession {
             .is_some_and(|old| (codec == VideoCodec::H264 && is_keyframe) || old.codec != codec);
         if should_rotate {
             if let Some(mut old) = guard.take() {
-                if old.last_write_duration > OLD_GOP_STALL_THRESHOLD {
-                    // Old GOP stream already experienced congestion backpressure >150ms: reset immediately.
+                // Scale old-GOP drain budget with live QUIC RTT (2.5x RTT, clamped 250ms..3s) so
+                // high-RTT WAN/relay links (>150ms RTT) never abort an in-flight GOP before its FIN is ACKed.
+                let rtt = self.inner.connection().rtt();
+                let stall_threshold = rtt
+                    .mul_f32(2.5)
+                    .clamp(OLD_GOP_STALL_MIN, OLD_GOP_STALL_MAX);
+                if old.last_write_duration > stall_threshold {
                     let _ = old.stream.reset(VIDEO_STREAM_ERR_SUPERSEDED.into());
                 } else {
-                    // Downgrade retiring GOP stream below active video/input/clipboard, finish cleanly,
-                    // and actively reset if unacked tail packets linger past 150ms.
                     let _ = old.stream.set_priority(STREAM_PRIORITY_VIDEO_STALE);
                     let _ = old.stream.finish();
                     tokio::spawn(async move {
-                        if tokio::time::timeout(OLD_GOP_STALL_THRESHOLD, old.stream.stopped())
+                        if tokio::time::timeout(stall_threshold, old.stream.stopped())
                             .await
                             .is_err()
                         {

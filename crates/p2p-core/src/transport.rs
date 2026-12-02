@@ -4,6 +4,7 @@ use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use tokio::io::{Interest, ReadBuf};
@@ -18,6 +19,11 @@ const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Compact socket buffer size (32 KiB) for short-lived Birthday Paradox ephemeral punch sockets
 /// so spawning 256 temporary sockets consumes minimal kernel memory until one wins promotion.
 const EPHEMERAL_UDP_BUF_BYTES: usize = 32 * 1024;
+
+/// Cap per-call UDP GSO burst to 16 segments (still cuts syscalls by ~94% on high-bitrate video
+/// while preventing Windows's raw 512-segment GSO limit from causing micro-burst bufferbloat on
+/// home routers and P4 UDP relays).
+const MAX_GSO_BURST_SEGMENTS: usize = 16;
 
 /// On Windows, disable `SIO_UDP_CONNRESET` on unconnected UDP sockets so ICMP Port Unreachable
 /// replies during NAT hole-punching / port-prediction bursts never poison `recv_from` / `send_to`
@@ -156,6 +162,10 @@ pub struct RealUdpTransport {
     socket: UdpSocket,
     udp_state: UdpSocketState,
     local: SocketAddr,
+    /// Latched true if OS/VPN/TUN adapter rejects UDP GSO (`UDP_SEND_MSG_SIZE` / `UDP_SEGMENT`).
+    gso_disabled: AtomicBool,
+    /// Latched true if OS/VPN/TUN adapter rejects `WSASendMsg` / `sendmsg` control messages (e.g. `IP_ECN`).
+    sendmsg_disabled: AtomicBool,
 }
 
 impl RealUdpTransport {
@@ -187,6 +197,8 @@ impl RealUdpTransport {
             socket,
             udp_state,
             local,
+            gso_disabled: AtomicBool::new(false),
+            sendmsg_disabled: AtomicBool::new(false),
         }))
     }
 
@@ -197,7 +209,24 @@ impl RealUdpTransport {
             socket,
             udp_state,
             local,
+            gso_disabled: AtomicBool::new(false),
+            sendmsg_disabled: AtomicBool::new(false),
         }))
+    }
+
+    fn send_chunks_plain(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        let seg_size = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len())
+            .max(1);
+        for seg in transmit.contents.chunks(seg_size) {
+            match self.socket.try_send_to(seg, transmit.destination) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                Err(_) => continue,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -266,9 +295,44 @@ impl UdpTransport for RealUdpTransport {
     }
 
     fn try_send_transmit(&self, transmit: &Transmit<'_>) -> Option<io::Result<()>> {
-        Some(self.socket.try_io(Interest::WRITABLE, || {
-            self.udp_state.send((&self.socket).into(), transmit)
-        }))
+        if self.sendmsg_disabled.load(Ordering::Relaxed) {
+            return Some(self.send_chunks_plain(transmit));
+        }
+        if transmit.segment_size.is_some() && self.gso_disabled.load(Ordering::Relaxed) {
+            return Some(self.send_chunks_plain(transmit));
+        }
+
+        let res = self.socket.try_io(Interest::WRITABLE, || {
+            self.udp_state.try_send((&self.socket).into(), transmit)
+        });
+        match res {
+            Ok(()) => Some(Ok(())),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(Err(e)),
+            Err(e) => {
+                // On Windows VPN/TUN/Wintun drivers, WSASendMsg with UDP_SEND_MSG_SIZE or IP_ECN
+                // can return WSAEINVAL/Unsupported. Auto-fallback immediately so zero packets are lost!
+                if transmit.segment_size.is_some()
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidInput
+                            | io::ErrorKind::Unsupported
+                            | io::ErrorKind::Other
+                    )
+                {
+                    self.gso_disabled.store(true, Ordering::Relaxed);
+                    return Some(self.send_chunks_plain(transmit));
+                }
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) {
+                    self.sendmsg_disabled.store(true, Ordering::Relaxed);
+                    return Some(self.send_chunks_plain(transmit));
+                }
+                // Transient errors (e.g. EMSGSIZE on MTU probe, ICMP reset): let QUIC recover cleanly.
+                Some(Ok(()))
+            }
+        }
     }
 
     fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -276,7 +340,15 @@ impl UdpTransport for RealUdpTransport {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.udp_state.max_gso_segments()
+        if self.gso_disabled.load(Ordering::Relaxed)
+            || self.sendmsg_disabled.load(Ordering::Relaxed)
+        {
+            1
+        } else {
+            self.udp_state
+                .max_gso_segments()
+                .min(MAX_GSO_BURST_SEGMENTS)
+        }
     }
 
     fn max_receive_segments(&self) -> usize {

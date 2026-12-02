@@ -18,6 +18,26 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tracing::info;
 
+/// Binds a non-blocking UDP socket with best-effort 4 MiB send/recv buffers
+/// so P4 UDP relay bursts never suffer kernel tail drops under high-RTT video traffic.
+fn bind_enlarged_udp_socket(addr: SocketAddr) -> Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        let _ = sock.set_only_v6(true);
+    }
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_sock)?)
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub signal_bind: SocketAddr,
@@ -152,7 +172,7 @@ pub async fn start_server(cfg: ServerConfig) -> Result<P2pServerHandle> {
     };
     let probe_v6_addr = probe_v6.as_ref().map(|(_, a)| *a);
 
-    let relay_udp_socket = Arc::new(UdpSocket::bind(cfg.relay_udp_bind).await?);
+    let relay_udp_socket = Arc::new(bind_enlarged_udp_socket(cfg.relay_udp_bind)?);
     let relay_udp_addr = relay_udp_socket.local_addr()?;
 
     let relay_tcp_listener = TcpListener::bind(cfg.relay_tcp_bind).await?;

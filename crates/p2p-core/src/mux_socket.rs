@@ -659,14 +659,27 @@ impl MuxSocket {
         secondary: Option<SocketAddr>,
         timeout: Duration,
     ) -> (Option<SocketAddr>, NatMappingKind) {
-        let Ok(first) = self.probe_public_address(primary, timeout).await else {
-            return (None, NatMappingKind::Unknown);
+        let sec = secondary.filter(|s| *s != primary && s.is_ipv4());
+        let first = match self.probe_public_address(primary, timeout).await {
+            Ok(addr) => addr,
+            Err(_) => {
+                // If primary probe port drops packets (e.g. lossy WAN), still fall back to secondary
+                // so we obtain a reflexive IPv4 candidate for P3 hole punching!
+                if let Some(sec_addr) = sec {
+                    let fb = self
+                        .probe_public_address(sec_addr, timeout.min(Duration::from_millis(1500)))
+                        .await
+                        .ok();
+                    return (fb, NatMappingKind::Unknown);
+                }
+                return (None, NatMappingKind::Unknown);
+            }
         };
-        let Some(sec) = secondary.filter(|s| *s != primary && s.is_ipv4()) else {
+        let Some(sec_addr) = sec else {
             return (Some(first), NatMappingKind::Unknown);
         };
-        let sec_timeout = timeout.min(Duration::from_millis(650));
-        match self.probe_public_address(sec, sec_timeout).await {
+        let sec_timeout = timeout.min(Duration::from_millis(1500));
+        match self.probe_public_address(sec_addr, sec_timeout).await {
             Ok(second) => {
                 let nat = NatMappingKind::infer_from_dual_probe(first, second);
                 let chosen = match nat {
@@ -1319,9 +1332,11 @@ impl MuxSocket {
             let Ok(total) = encode_udp_relay_into(hdr, seg, &mut stack_buf) else {
                 continue;
             };
+            // Do not set IP_ECN on outer P4 UDP relay datagrams: p2p-server does not forward
+            // IP ECN markings, and some ISP/VPN middleboxes silently drop ECT(0)-marked UDP packets.
             let out_tx = Transmit {
                 destination: relay_addr,
-                ecn: transmit.ecn,
+                ecn: None,
                 contents: &stack_buf[..total],
                 segment_size: None,
                 src_ip: None,
