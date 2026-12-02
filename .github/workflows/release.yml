@@ -18,6 +18,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -31,7 +35,7 @@ jobs:
       is_prerelease: ${{ steps.tag.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine release version tag
         id: tag
@@ -68,45 +72,34 @@ jobs:
         include:
           - platform: linux-x86_64
             os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
-            bin_ext: ""
             cross_apt: ""
             linker_env_name: ""
             linker_bin: ""
             cc_env_name: ""
           - platform: linux-aarch64
             os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             archive_ext: tar.gz
-            bin_ext: ""
             cross_apt: "gcc-aarch64-linux-gnu libc6-dev-arm64-cross"
             linker_env_name: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
             linker_bin: aarch64-linux-gnu-gcc
             cc_env_name: CC_aarch64_unknown_linux_gnu
           - platform: windows-x86_64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             archive_ext: zip
-            bin_ext: ".exe"
             cross_apt: ""
             linker_env_name: ""
             linker_bin: ""
             cc_env_name: ""
-          - platform: macos-aarch64
+          # Build both macOS architectures sequentially on a single macos-latest runner
+          # to halve macOS arm64 runner contention and reuse Cargo crate/proc-macro cache.
+          - platform: macos
             os: macos-latest
-            target: aarch64-apple-darwin
+            targets: "aarch64-apple-darwin,x86_64-apple-darwin"
             archive_ext: tar.gz
-            bin_ext: ""
-            cross_apt: ""
-            linker_env_name: ""
-            linker_bin: ""
-            cc_env_name: ""
-          - platform: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            archive_ext: tar.gz
-            bin_ext: ""
             cross_apt: ""
             linker_env_name: ""
             linker_bin: ""
@@ -114,12 +107,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install Rust toolchain & target
+      - name: Install Rust toolchain & target(s)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Install Linux cross-compiler (if needed)
         if: matrix.cross_apt != ''
@@ -135,22 +128,30 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.platform }}
 
       - name: Run tests on native host targets
-        if: matrix.platform == 'linux-x86_64' || matrix.platform == 'windows-x86_64' || matrix.platform == 'macos-aarch64'
+        if: matrix.platform == 'linux-x86_64' || matrix.platform == 'windows-x86_64' || matrix.platform == 'macos'
         run: cargo test --workspace --locked
 
       - name: Build release binaries (desktop + server)
-        if: matrix.platform != 'linux-aarch64'
-        run: cargo build --release --locked --target ${{ matrix.target }} -p p2p-server -p p2p-cli -p p2p-desktop
+        if: matrix.platform == 'linux-x86_64' || matrix.platform == 'windows-x86_64'
+        run: cargo build --release --locked --target ${{ matrix.targets }} -p p2p-server -p p2p-cli -p p2p-desktop
 
       - name: Build release binaries (headless linux-aarch64 server + cli)
         if: matrix.platform == 'linux-aarch64'
-        run: cargo build --release --locked --target ${{ matrix.target }} -p p2p-server -p p2p-cli
+        run: cargo build --release --locked --target ${{ matrix.targets }} -p p2p-server -p p2p-cli
 
-      - name: Package release archive (Unix)
-        if: matrix.archive_ext == 'tar.gz'
+      - name: Build release binaries (macOS arm64 + x86_64)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-darwin -p p2p-server -p p2p-cli -p p2p-desktop
+          cargo build --release --locked --target x86_64-apple-darwin -p p2p-server -p p2p-cli -p p2p-desktop
+
+      - name: Package release archive (Linux)
+        if: matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64'
         shell: bash
         run: |
           set -euo pipefail
@@ -159,11 +160,11 @@ jobs:
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/docs" "${STAGE}/deploy"
 
-          cp "target/${{ matrix.target }}/release/p2p-server" "${STAGE}/"
-          cp "target/${{ matrix.target }}/release/p2p-cli" "${STAGE}/"
+          cp "target/${{ matrix.targets }}/release/p2p-server" "${STAGE}/"
+          cp "target/${{ matrix.targets }}/release/p2p-cli" "${STAGE}/"
           chmod +x "${STAGE}/p2p-server" "${STAGE}/p2p-cli"
-          if [[ -f "target/${{ matrix.target }}/release/p2p-desktop" ]]; then
-            cp "target/${{ matrix.target }}/release/p2p-desktop" "${STAGE}/"
+          if [[ -f "target/${{ matrix.targets }}/release/p2p-desktop" ]]; then
+            cp "target/${{ matrix.targets }}/release/p2p-desktop" "${STAGE}/"
             chmod +x "${STAGE}/p2p-desktop"
           fi
 
@@ -175,6 +176,37 @@ jobs:
           rm -rf "${STAGE}"
           ls -lh "dist/${PKG}.tar.gz"
 
+      - name: Package release archives (macOS arm64 + x86_64)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+
+          package_macos() {
+            local arch_name="$1"
+            local rust_target="$2"
+            local pkg="p2premote-${TAG}-${arch_name}"
+            local stage="dist/${pkg}"
+            mkdir -p "${stage}/docs" "${stage}/deploy"
+
+            cp "target/${rust_target}/release/p2p-server" "${stage}/"
+            cp "target/${rust_target}/release/p2p-cli" "${stage}/"
+            cp "target/${rust_target}/release/p2p-desktop" "${stage}/"
+            chmod +x "${stage}/p2p-server" "${stage}/p2p-cli" "${stage}/p2p-desktop"
+
+            cp README.md "${stage}/"
+            cp docs/protocol.md "${stage}/docs/"
+            cp -r deploy/. "${stage}/deploy/"
+
+            tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+            rm -rf "${stage}"
+            ls -lh "dist/${pkg}.tar.gz"
+          }
+
+          package_macos "macos-aarch64" "aarch64-apple-darwin"
+          package_macos "macos-x86_64" "x86_64-apple-darwin"
+
       - name: Package release archive (Windows)
         if: matrix.archive_ext == 'zip'
         shell: pwsh
@@ -185,9 +217,9 @@ jobs:
           $stage = Join-Path "dist" $pkg
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs"), (Join-Path $stage "deploy") | Out-Null
 
-          Copy-Item "target/${{ matrix.target }}/release/p2p-server.exe" $stage
-          Copy-Item "target/${{ matrix.target }}/release/p2p-cli.exe" $stage
-          Copy-Item "target/${{ matrix.target }}/release/p2p-desktop.exe" $stage
+          Copy-Item "target/${{ matrix.targets }}/release/p2p-server.exe" $stage
+          Copy-Item "target/${{ matrix.targets }}/release/p2p-cli.exe" $stage
+          Copy-Item "target/${{ matrix.targets }}/release/p2p-desktop.exe" $stage
           Copy-Item "README.md" $stage
           Copy-Item "docs/protocol.md" (Join-Path $stage "docs")
           Copy-Item "deploy/*" (Join-Path $stage "deploy") -Recurse -Force
@@ -198,7 +230,7 @@ jobs:
           Get-Item $zipPath | Select-Object Name, Length
 
       - name: Upload platform archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}
           path: dist/p2premote-*.${{ matrix.archive_ext }}
@@ -210,10 +242,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all platform archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: release-*
@@ -235,7 +267,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload complete bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: p2premote-release-bundle-${{ needs.prepare.outputs.tag }}
           path: dist/
@@ -243,7 +275,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: needs.prepare.outputs.should_publish == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: P2Premote ${{ needs.prepare.outputs.tag }}
