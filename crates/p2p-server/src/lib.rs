@@ -18,9 +18,53 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tracing::info;
 
-/// Binds a non-blocking UDP socket with best-effort 4 MiB send/recv buffers
-/// so P4 UDP relay bursts never suffer kernel tail drops under high-RTT video traffic.
-fn bind_enlarged_udp_socket(addr: SocketAddr) -> Result<UdpSocket> {
+/// On Windows, disable SIO_UDP_CONNRESET on unconnected UDP sockets so ICMP Port Unreachable
+/// replies from disconnected peers never poison recv_from/send_to with WSAECONNRESET (10054).
+#[cfg(windows)]
+fn disable_udp_connreset(sock: &socket2::Socket) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+            lp_completion_routine: *const c_void,
+        ) -> i32;
+    }
+
+    let mut enable: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            sock.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&mut enable as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_udp_connreset(_sock: &socket2::Socket) {}
+
+/// Binds a non-blocking UDP socket with best-effort enlarged send/recv buffers
+/// and Windows SIO_UDP_CONNRESET disabled.
+fn bind_udp_socket(addr: SocketAddr, buf_bytes: usize) -> Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
@@ -30,8 +74,9 @@ fn bind_enlarged_udp_socket(addr: SocketAddr) -> Result<UdpSocket> {
     if addr.is_ipv6() {
         let _ = sock.set_only_v6(true);
     }
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    disable_udp_connreset(&sock);
+    let _ = sock.set_recv_buffer_size(buf_bytes);
+    let _ = sock.set_send_buffer_size(buf_bytes);
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
@@ -153,11 +198,11 @@ pub async fn start_server(cfg: ServerConfig) -> Result<P2pServerHandle> {
     let signal_listener = TcpListener::bind(cfg.signal_bind).await?;
     let signal_addr = signal_listener.local_addr()?;
 
-    let probe_socket = Arc::new(UdpSocket::bind(cfg.probe_bind).await?);
+    let probe_socket = Arc::new(bind_udp_socket(cfg.probe_bind, 512 * 1024)?);
     let probe_addr = probe_socket.local_addr()?;
 
     let probe_v6 = match cfg.probe_v6_bind {
-        Some(addr) => match UdpSocket::bind(addr).await {
+        Some(addr) => match bind_udp_socket(addr, 512 * 1024) {
             Ok(sock) => {
                 let sock = Arc::new(sock);
                 let local = sock.local_addr()?;
@@ -172,7 +217,7 @@ pub async fn start_server(cfg: ServerConfig) -> Result<P2pServerHandle> {
     };
     let probe_v6_addr = probe_v6.as_ref().map(|(_, a)| *a);
 
-    let relay_udp_socket = Arc::new(bind_enlarged_udp_socket(cfg.relay_udp_bind)?);
+    let relay_udp_socket = Arc::new(bind_udp_socket(cfg.relay_udp_bind, 4 * 1024 * 1024)?);
     let relay_udp_addr = relay_udp_socket.local_addr()?;
 
     let relay_tcp_listener = TcpListener::bind(cfg.relay_tcp_bind).await?;

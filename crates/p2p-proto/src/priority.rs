@@ -133,7 +133,9 @@ impl NatMappingKind {
         }
         if first.ip() == second.ip() {
             let delta = second.port() as i32 - first.port() as i32;
-            if delta != 0 && delta.abs() <= 16 {
+            // Allow up to ±48 delta so busy CGNATs with background port allocation drift
+            // between probe 1 and probe 2 are still classified as sequential rather than random.
+            if delta != 0 && delta.abs() <= 48 {
                 return Self::SymmetricSequential {
                     stride: delta as i16,
                     last_port: second.port(),
@@ -242,9 +244,14 @@ fn classify_local_v6(v6: Ipv6Addr) -> Option<PathPriority> {
     if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
         return None;
     }
-    let seg0 = v6.segments()[0];
+    let segs = v6.segments();
+    let seg0 = segs[0];
     // Link-local fe80::/10 requires scope id; skip for cross-host signaling.
     if (seg0 & 0xffc0) == 0xfe80 {
+        return None;
+    }
+    // Skip Teredo (2001:0000::/32) and RFC 3849 documentation (2001:0db8::/32) addresses.
+    if seg0 == 0x2001 && (segs[1] == 0x0000 || segs[1] == 0x0db8) {
         return None;
     }
     // Unique Local Address (ULA) fc00::/7 -> LAN

@@ -6,8 +6,9 @@ use p2p_proto::signaling::{read_signal_msg, write_signal_msg, RelayGrant, Signal
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
@@ -26,6 +27,7 @@ pub struct SignalingContext {
 }
 
 struct OnlinePeer {
+    conn_id: u64,
     cert_fp: CertFingerprint,
     tx: mpsc::Sender<SignalMessage>,
     rtt_ms: Option<u32>,
@@ -36,13 +38,20 @@ struct PendingSession {
     responder_id: String,
     session_key: SessionKey,
     expires_unix_sec: u64,
+    created_at: Instant,
+}
+
+struct ActiveSessionEntry {
+    initiator_id: String,
+    responder_id: String,
+    expires_unix_sec: u64,
 }
 
 #[derive(Default)]
 struct SignalingState {
     peers: HashMap<String, OnlinePeer>,
     pending: HashMap<SessionId, PendingSession>,
-    active_sessions: HashMap<SessionId, (String, String)>,
+    active_sessions: HashMap<SessionId, ActiveSessionEntry>,
 }
 
 pub async fn run_signaling_server(
@@ -52,6 +61,9 @@ pub async fn run_signaling_server(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let state = Arc::new(RwLock::new(SignalingState::default()));
+    let next_conn_id = AtomicU64::new(1);
+    let mut gc_interval = tokio::time::interval(Duration::from_secs(60));
+    gc_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -60,17 +72,25 @@ pub async fn run_signaling_server(
                     break;
                 }
             }
+            _ = gc_interval.tick() => {
+                let now_unix = unix_timestamp_secs();
+                let mut guard = state.write();
+                guard.pending.retain(|_, p| p.created_at.elapsed() < Duration::from_secs(60));
+                guard.active_sessions.retain(|_, s| s.expires_unix_sec >= now_unix);
+            }
             res = listener.accept() => {
                 let (stream, peer_addr) = match res {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
                 let _ = stream.set_nodelay(true);
+                let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                 let acceptor = tls_acceptor.clone();
                 let state = Arc::clone(&state);
                 let ctx = ctx.clone();
+                let conn_shut = shutdown.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_signal_conn(stream, peer_addr.ip(), acceptor, state, ctx).await {
+                    if let Err(err) = handle_signal_conn(conn_id, stream, peer_addr.ip(), acceptor, state, ctx, conn_shut).await {
                         debug!(%peer_addr, %err, "signaling connection ended");
                     }
                 });
@@ -97,11 +117,13 @@ fn make_relay_grant(
 }
 
 async fn handle_signal_conn(
+    conn_id: u64,
     stream: tokio::net::TcpStream,
     observed_ip: IpAddr,
     acceptor: TlsAcceptor,
     state: Arc<RwLock<SignalingState>>,
     ctx: SignalingContext,
+    mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let tls_stream = acceptor.accept(stream).await?;
     let (mut reader, mut writer) = tokio::io::split(tls_stream);
@@ -118,12 +140,25 @@ async fn handle_signal_conn(
     let mut registered_peer_id: Option<String> = None;
     let mut registered_sent_at: Option<Instant> = None;
 
-    while let Ok(msg) = read_signal_msg(&mut reader).await {
+    loop {
+        let msg = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { break; }
+                continue;
+            }
+            res = read_signal_msg(&mut reader) => {
+                match res {
+                    Ok(m) => m,
+                    Err(_) => break,
+                }
+            }
+        };
         match msg {
             SignalMessage::Register { peer_id, cert_fp } => {
                 state.write().peers.insert(
                     peer_id.clone(),
                     OnlinePeer {
+                        conn_id,
                         cert_fp,
                         tx: out_tx.clone(),
                         rtt_ms: None,
@@ -207,6 +242,7 @@ async fn handle_signal_conn(
                         responder_id: target_peer_id.clone(),
                         session_key,
                         expires_unix_sec: expires,
+                        created_at: Instant::now(),
                     },
                 );
 
@@ -251,7 +287,11 @@ async fn handle_signal_conn(
                     };
                     guard.active_sessions.insert(
                         session_id,
-                        (pending.initiator_id.clone(), pending.responder_id.clone()),
+                        ActiveSessionEntry {
+                            initiator_id: pending.initiator_id.clone(),
+                            responder_id: pending.responder_id.clone(),
+                            expires_unix_sec: pending.expires_unix_sec,
+                        },
                     );
                     let init_grant = make_relay_grant(
                         &ctx,
@@ -303,8 +343,14 @@ async fn handle_signal_conn(
                 };
                 let peer_tx = {
                     let guard = state.read();
-                    guard.active_sessions.get(&session_id).and_then(|(a, b)| {
-                        let target = if a == my_id { b } else { a };
+                    guard.active_sessions.get(&session_id).and_then(|entry| {
+                        let target = if &entry.initiator_id == my_id {
+                            &entry.responder_id
+                        } else if &entry.responder_id == my_id {
+                            &entry.initiator_id
+                        } else {
+                            return None;
+                        };
                         guard.peers.get(target).map(|p| p.tx.clone())
                     })
                 };
@@ -322,15 +368,21 @@ async fn handle_signal_conn(
                 session_id,
                 round,
                 mode,
-                ..
+                delay_ms,
             } => {
                 let Some(ref my_id) = registered_peer_id else {
                     continue;
                 };
                 let peer_tx = {
                     let guard = state.read();
-                    guard.active_sessions.get(&session_id).and_then(|(a, b)| {
-                        let target = if a == my_id { b } else { a };
+                    guard.active_sessions.get(&session_id).and_then(|entry| {
+                        let target = if &entry.initiator_id == my_id {
+                            &entry.responder_id
+                        } else if &entry.responder_id == my_id {
+                            &entry.initiator_id
+                        } else {
+                            return None;
+                        };
                         guard.peers.get(target).map(|p| p.tx.clone())
                     })
                 };
@@ -340,7 +392,7 @@ async fn handle_signal_conn(
                             session_id,
                             round,
                             mode,
-                            delay_ms: 0,
+                            delay_ms: delay_ms.min(1000),
                         })
                         .await;
                 }
@@ -350,8 +402,42 @@ async fn handle_signal_conn(
     }
 
     if let Some(peer_id) = registered_peer_id {
-        state.write().peers.remove(&peer_id);
-        info!(%peer_id, "peer disconnected");
+        let failed_initiators: Vec<mpsc::Sender<SignalMessage>> = {
+            let mut guard = state.write();
+            // Only remove if this connection is still the registered live peer (never evict a newer reconnect!).
+            let removed = if guard.peers.get(&peer_id).is_some_and(|p| p.conn_id == conn_id) {
+                guard.peers.remove(&peer_id);
+                true
+            } else {
+                false
+            };
+            if removed {
+                let mut waiting_ids = Vec::new();
+                guard.pending.retain(|_, p| {
+                    if p.responder_id == peer_id {
+                        waiting_ids.push(p.initiator_id.clone());
+                        false
+                    } else {
+                        p.initiator_id != peer_id
+                    }
+                });
+                waiting_ids
+                    .into_iter()
+                    .filter_map(|id| guard.peers.get(&id).map(|p| p.tx.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for tx in failed_initiators {
+            let _ = tx
+                .send(SignalMessage::Error {
+                    code: "peer_offline".into(),
+                    message: format!("target peer '{peer_id}' disconnected before accepting"),
+                })
+                .await;
+        }
+        info!(%peer_id, conn_id, "peer disconnected");
     }
     writer_task.abort();
     Ok(())

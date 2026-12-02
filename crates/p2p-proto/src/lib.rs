@@ -25,8 +25,12 @@ pub const MAX_TCP_RELAY_FRAME: usize = 2048;
 /// Maximum single signaling JSON frame size.
 pub const MAX_SIGNAL_FRAME: usize = 65_536;
 
-/// Recommended safe QUIC MTU across all 6 tiers (IPv6 + 48B relay header headroom).
+/// Recommended initial/minimum QUIC MTU across all 6 tiers (RFC 9000 minimum, IPv6 + 48B relay safe).
 pub const SAFE_QUIC_MTU: u16 = 1200;
+
+/// Safe PMTUD upper bound across all 6 tiers including P4 UDP Relay (48B header) + VPN/TUN/PPPoE:
+/// 1320 + 48 (RelayHeader) + 28 (IPv4+UDP) = 1396 <= 1400B VPN/TUN MTU.
+pub const SAFE_QUIC_MAX_MTU: u16 = 1320;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {

@@ -7,14 +7,14 @@ use p2p_proto::relay::{
 use tokio::io::AsyncWriteExt;
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, trace};
 
-type RelayTable = Arc<RwLock<HashMap<(SessionId, RelayRole), mpsc::Sender<Vec<u8>>>>>;
+type RelayTable = Arc<RwLock<HashMap<(SessionId, RelayRole), (u64, mpsc::Sender<Vec<u8>>)>>>;
 
 pub async fn run_tcp_relay(
     listener: TcpListener,
@@ -24,6 +24,7 @@ pub async fn run_tcp_relay(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let table: RelayTable = Arc::new(RwLock::new(HashMap::new()));
+    let next_conn_id = AtomicU64::new(1);
 
     loop {
         tokio::select! {
@@ -38,11 +39,12 @@ pub async fn run_tcp_relay(
                     Err(_) => continue,
                 };
                 let _ = stream.set_nodelay(true);
+                let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                 let acceptor = tls_acceptor.clone();
                 let table = Arc::clone(&table);
                 let stats = Arc::clone(&stats);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_tcp_relay_conn(stream, acceptor, relay_secret, table, stats).await {
+                    if let Err(err) = handle_tcp_relay_conn(conn_id, stream, acceptor, relay_secret, table, stats).await {
                         debug!(%peer_addr, %err, "TCP/TLS relay connection closed");
                     }
                 });
@@ -52,6 +54,7 @@ pub async fn run_tcp_relay(
 }
 
 async fn handle_tcp_relay_conn(
+    conn_id: u64,
     stream: tokio::net::TcpStream,
     acceptor: TlsAcceptor,
     relay_secret: [u8; 32],
@@ -92,14 +95,14 @@ async fn handle_tcp_relay_conn(
     stats.tcp_relay_binds.fetch_add(1, Ordering::Relaxed);
     trace!(session = ?hdr.session_id, role = ?hdr.role, "TCP/TLS relay bound");
 
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
     let my_key = (hdr.session_id, hdr.role);
     let peer_key = (hdr.session_id, hdr.role.peer_role());
-    table.write().insert(my_key, tx);
+    table.write().insert(my_key, (conn_id, tx));
 
     let writer_task = tokio::spawn(async move {
-        // Coalesce queued frames up to one full TLS 1.3 record (~16 KiB) per write + flush.
-        const MAX_TLS_BATCH_BYTES: usize = 16 * 1024;
+        // Coalesce queued frames up to 32 KiB per write + flush (rustls splits into 16 KiB TLS records).
+        const MAX_TLS_BATCH_BYTES: usize = 32 * 1024;
         let mut batch = Vec::with_capacity(MAX_TLS_BATCH_BYTES);
         while let Some(first) = rx.recv().await {
             batch.clear();
@@ -124,19 +127,26 @@ async fn handle_tcp_relay_conn(
         if hdr.expires_unix_sec < unix_timestamp_secs() {
             break;
         }
-        let peer_tx = table.read().get(&peer_key).cloned();
+        let peer_tx = table.read().get(&peer_key).map(|(_, tx)| tx.clone());
         if let Some(peer_tx) = peer_tx {
-            // Bounded non-blocking enqueue (tail-drop on congestion).
-            if peer_tx.try_send(frame.clone()).is_ok() {
+            let frame_len = frame.len() as u64;
+            // Bounded non-blocking enqueue (tail-drop on congestion), zero redundant clone.
+            if peer_tx.try_send(frame).is_ok() {
                 stats.tcp_relay_packets_forwarded.fetch_add(1, Ordering::Relaxed);
                 stats
                     .tcp_relay_bytes_forwarded
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
+                    .fetch_add(frame_len, Ordering::Relaxed);
             }
         }
     }
 
-    table.write().remove(&my_key);
+    // Only remove our entry if a newer reconnected tunnel hasn't replaced it.
+    {
+        let mut guard = table.write();
+        if guard.get(&my_key).is_some_and(|(id, _)| *id == conn_id) {
+            guard.remove(&my_key);
+        }
+    }
     writer_task.abort();
     Ok(())
 }
