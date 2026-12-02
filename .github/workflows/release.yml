@@ -282,8 +282,7 @@ jobs:
           git fetch --tags --force
           NOTES="$(git tag -l --format='%(contents)' "${TAG}" || true)"
           if [[ -n "${NOTES}" ]]; then
-            printf '%s
-' "${NOTES}" > dist/RELEASE_NOTES.md
+            printf '%s\n' "${NOTES}" > dist/RELEASE_NOTES.md
             echo "HAS_TAG_NOTES=true" >> "$GITHUB_ENV"
           else
             echo "HAS_TAG_NOTES=false" >> "$GITHUB_ENV"
