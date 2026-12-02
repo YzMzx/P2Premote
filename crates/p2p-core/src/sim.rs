@@ -4,7 +4,12 @@ use rand::Rng;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+
+/// Disjoint port-block allocator for simulated `SymmetricSequential` NAT boxes (12_000..29_000),
+/// strictly outside Linux (32768..60999), macOS/Windows (49152..65535), and Birthday Paradox
+/// ephemeral ranges so parallel E2E tests never collide and corrupt sequential stride parity.
+static NEXT_SYM_SEQ_BLOCK: AtomicU16 = AtomicU16::new(12_000);
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -265,10 +270,12 @@ impl SimNatTransport {
                 let mut cursor = self.next_seq_port.lock().await;
                 let step = stride.max(1);
                 if *cursor == 0 {
-                    // Pick a random base port with plenty of headroom for sequential allocations.
+                    // Reserve a disjoint 250-port block in 12_000..29_000 so parallel tests
+                    // (including 256-socket Birthday Paradox rounds in 32768..60999) never collide.
                     let mut chosen = None;
                     for _ in 0..32 {
-                        let base: u16 = 30_000 + (rand::random::<u16>() % 18_000);
+                        let raw = NEXT_SYM_SEQ_BLOCK.fetch_add(250, Ordering::Relaxed);
+                        let base = 12_000 + (raw.wrapping_sub(12_000) % 16_000);
                         if let Ok(s) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base)).await {
                             *cursor = base.saturating_add(step);
                             chosen = Some(s);
@@ -295,7 +302,8 @@ impl SimNatTransport {
                             bound = Some(s);
                             break;
                         }
-                        p = p.saturating_add(1);
+                        // Advance by exact stride on any external collision to preserve stride parity.
+                        p = p.saturating_add(step);
                     }
                     match bound {
                         Some(s) => s,
